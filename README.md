@@ -1,0 +1,68 @@
+# Student Reports
+
+A web app for generating per-student assessment report PDFs. Teachers pick a student and subject, record rubric-based results, and the backend renders a PDF report. Admins manage the organisation structure, users and bulk student imports.
+
+- **Backend:** FastAPI, SQLAlchemy 2, PostgreSQL, Alembic, JWT auth, ReportLab (PDF)
+- **Frontend:** Next.js 16, React 19, Tailwind 4
+
+## Data this application holds
+
+> **This repository contains no data.** The database lives only in PostgreSQL. SQL dumps and backups are git-ignored on purpose, because a real deployment stores **personal data about students (children)** and must be handled accordingly.
+
+### Hierarchy
+
+```
+Organization -> Lab -> School -> Subject / Batch -> Student -> Report
+```
+
+| Table | What it stores | Sensitivity |
+|---|---|---|
+| `organizations` | Partner organisations (id, name) | Low |
+| `labs` | Labs run under an organisation | Low |
+| `schools` | Schools in a lab: name, medium of instruction | Low |
+| `subjects` | Subjects taught at a school, per academic year | Low |
+| `batches` | Class batches at a school for a subject, per academic year | Low |
+| `students` | **Student ID, full name**, school, batch, subject, academic year | **Personal data (minors)** |
+| `reports` | **Per-student assessment**: selected phases, rubric answers/scores (JSON), teacher remark, status (`draft`/`generated`), and the generated **PDF** (base64 in the DB) | **Personal data (minors)** |
+| `users` | Staff accounts: **email, bcrypt password hash**, role (`superadmin`/`admin`/`teacher`), assigned org/lab | Personal data + credentials |
+| `rubric_subjects`, `rubric_phases`, `rubric_questions`, `rubric_responses` | The assessment rubric: subjects, phases, questions, answer options and scores | Low |
+
+Reports are stored once, as base64 text in `reports.pdf_base64`, and served on demand from `GET /report/{id}/pdf`.
+
+### Access model
+
+Roles are `superadmin`, `admin` and `teacher`. The JWT carries role, org and lab. Access is scoped by organisation and lab (see `backend/routes/access.py`):
+
+- superadmin, and an admin with no org/lab: unrestricted
+- admin or teacher with an org and/or lab: limited to it
+- teacher with nothing assigned: no access
+
+## Running locally
+
+### Backend
+
+```bash
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env        # fill in POSTGRES_URL, SECRET_KEY, superadmin credentials
+alembic upgrade head        # creates the schema; the app refuses to start otherwise
+uvicorn main:app --reload --port 8000
+```
+
+More detail (migrations, adopting an existing database) is in [backend/README.md](backend/README.md).
+
+### Frontend
+
+Needs Node 20.9 or newer.
+
+```bash
+cd frontend
+cp .env.example .env.local   # NEXT_PUBLIC_API_URL=http://localhost:8000
+npm install
+npm run dev
+```
+
+## Further reading
+
+- [DECISIONS.md](DECISIONS.md): architecture and design decisions

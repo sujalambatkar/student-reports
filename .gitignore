@@ -1,0 +1,26 @@
+# Secrets / local config
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env.local
+
+# Real student data: database dumps and backups must never be committed
+*.sql
+*.dump
+*.backup
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node / Next
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+
+# Local leftovers
+frontend/.git.nested-backup/
+.DS_Store
