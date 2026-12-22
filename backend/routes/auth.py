@@ -16,6 +16,11 @@ router = APIRouter()
 SECRET_KEY = os.getenv("SECRET_KEY")
 if not SECRET_KEY:
     raise RuntimeError("SECRET_KEY environment variable is not set")
+if len(SECRET_KEY) < 32 or SECRET_KEY.startswith("replace_with"):
+    raise RuntimeError(
+        "SECRET_KEY is too short or still the placeholder. Generate one with: "
+        'python -c "import secrets; print(secrets.token_hex(32))"'
+    )
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 8
 
@@ -71,22 +76,40 @@ def require_any_role(user: dict = Depends(get_current_user)):
     return user
 
 # --- Seed Superadmin ---
+_WEAK_PASSWORDS = {"changethis123", "strongpassword@2026", "password", "admin123", "yourpassword"}
+
+def _superadmin_credential_problem(email: str, password: str):
+    """Why these credentials must not be used to create the first superadmin, or None if fine."""
+    if not email or "@" not in email or email.lower().endswith(("@app.com", "@yourdomain.com")):
+        return "set SUPERADMIN_EMAIL to a real email address in the environment (.env)."
+    if not password:
+        return "set SUPERADMIN_PASSWORD in the environment (.env); there is no default."
+    if len(password) < 12 or password.lower() in _WEAK_PASSWORDS or "replace_with" in password.lower():
+        return "SUPERADMIN_PASSWORD must be at least 12 characters and not a known/placeholder password."
+    if len(password.encode()) > 72:
+        return "SUPERADMIN_PASSWORD must be at most 72 bytes (bcrypt limit)."
+    return None
+
 def seed_superadmin():
     from models.pg_database import SessionLocal
     db = SessionLocal()
     try:
-        email = os.getenv("SUPERADMIN_EMAIL", "superadmin@app.com")
-        password = os.getenv("SUPERADMIN_PASSWORD", "changethis123")
         existing = db.query(User).filter_by(role="superadmin").first()
-        if not existing:
-            db.add(User(
-                email=email,
-                password=hash_password(password),
-                role="superadmin",
-                created_at=datetime.utcnow().isoformat()
-            ))
-            db.commit()
-            print(f"Superadmin created: {email}")
+        if existing:
+            return
+        email = os.getenv("SUPERADMIN_EMAIL", "").strip()
+        password = os.getenv("SUPERADMIN_PASSWORD", "")
+        problem = _superadmin_credential_problem(email, password)
+        if problem:
+            raise RuntimeError(f"Cannot create the first superadmin: {problem}")
+        db.add(User(
+            email=email,
+            password=hash_password(password),
+            role="superadmin",
+            created_at=datetime.utcnow().isoformat()
+        ))
+        db.commit()
+        print(f"Superadmin created: {email}")
     finally:
         db.close()
 

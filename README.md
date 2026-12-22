@@ -45,7 +45,7 @@ Roles are `superadmin`, `admin` and `teacher`. The JWT carries role, org and lab
 cd backend
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env        # fill in POSTGRES_URL, SECRET_KEY, superadmin credentials
+cp .env.example .env        # fill in POSTGRES_URL, SECRET_KEY, SUPERADMIN_EMAIL/PASSWORD (all required, no defaults; weak ones are rejected)
 alembic upgrade head        # creates the schema; the app refuses to start otherwise
 uvicorn main:app --reload --port 8000
 ```
