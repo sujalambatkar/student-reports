@@ -8,6 +8,7 @@ from models.pg_models import (
     RubricSubject, RubricPhase, RubricQuestion, RubricResponse, User
 )
 from routes.auth import require_admin_or_above, get_current_user
+from routes.batch_ids import find_batch, new_batch_id
 from routes.access import (
     unrestricted, require_unrestricted, org_ok, lab_ok, school_ok, forbid,
     require_lab, require_school, require_subject, require_batch, require_student,
@@ -344,7 +345,11 @@ def get_batches(response: Response, school_id: str = "", subject_id: str = "", a
 def add_batch(batch: BatchSchema, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
     require_school(db, user, batch.school_id)
     require_subject(db, user, batch.subject_id)
-    batch_id = batch.batch_id or slugify(batch.batch_name).replace("/", "_")
+    if not batch.batch_name.strip():
+        raise HTTPException(status_code=400, detail="Batch name is required")
+    if find_batch(db, batch.school_id, batch.batch_name):
+        raise HTTPException(status_code=400, detail=f"This school already has a batch named '{batch.batch_name.strip()}'")
+    batch_id = batch.batch_id or new_batch_id(batch.school_id, batch.batch_name)
     if db.query(Batch).filter_by(batch_id=batch_id).first():
         raise HTTPException(status_code=400, detail=f"Batch '{batch_id}' already exists")
     if not db.query(Subject).filter_by(subject_id=batch.subject_id).first():
@@ -360,6 +365,9 @@ def update_batch(batch_id: str, batch: BatchSchema, db: Session = Depends(get_db
     if not existing:
         raise HTTPException(status_code=404, detail="Batch not found")
     if batch.batch_name and batch.batch_name.strip():
+        clash = find_batch(db, existing.school_id, batch.batch_name)
+        if clash and clash.batch_id != existing.batch_id:
+            raise HTTPException(status_code=400, detail=f"This school already has a batch named '{batch.batch_name.strip()}'")
         existing.batch_name = batch.batch_name.strip()
     db.commit()
     return {"message": "Batch updated successfully"}
@@ -637,11 +645,14 @@ async def bulk_import(
                     results["subjects"] += 1
 
                 # Create batch
-                batch_id = batch_name.lower().replace(" ", "_").replace("/", "_")
-                batch = db.query(Batch).filter_by(batch_id=batch_id).first()
-                if batch and (batch.school_id != school_id or batch.subject_id != subject_id):
-                    raise ValueError(f"batch '{batch_name}' already exists for a different school or subject")
+                # Batch names are unique per school, so look the batch up by (school, name); another school may use the same name
+                batch = find_batch(db, school_id, batch_name)
+                if batch and batch.subject_id != subject_id:
+                    raise ValueError(f"batch '{batch_name}' already exists in this school for a different subject")
+                batch_id = batch.batch_id if batch else new_batch_id(school_id, batch_name)
                 if not batch:
+                    if db.query(Batch).filter_by(batch_id=batch_id).first():
+                        raise ValueError(f"batch id '{batch_id}' is already taken by another school's batch; rename the batch")
                     db.add(Batch(batch_id=batch_id, batch_name=batch_name, school_id=school_id, subject_id=subject_id, academic_year=academic_year))
                     db.flush()
                     results["batches"] += 1

@@ -81,10 +81,10 @@ class TestRowIsolation:
         r = upload(client, admin_h, rows, "?skip_errors=true")
         assert r["imported"]["students"] == 2 and len(r["errors"]) == 1
 
-    def test_batch_name_already_used_by_another_school_is_an_error(self, client, admin_h, world, counts):
+    def test_batch_name_already_used_in_this_school_for_another_subject_is_an_error(self, client, admin_h, world, counts):
         before = counts()
-        r = upload(client, admin_h, [row("X", school="Some Other School", batch="acme_batch")])
-        assert r["rolled_back"] and "different school or subject" in r["errors"][0]
+        r = upload(client, admin_h, [row("X", org="acme", school="Acme School", lab="acme_lab", batch="Acme Batch")])
+        assert r["rolled_back"] and "different subject" in r["errors"][0]
         assert counts() == before
 
 

@@ -1,4 +1,4 @@
-from sqlalchemy import false, Column, Integer, String, Text, Boolean, DateTime, ForeignKey, UniqueConstraint
+from sqlalchemy import false, func, Index, Column, Integer, String, Text, Boolean, DateTime, ForeignKey, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 from models.pg_database import Base
@@ -58,6 +58,8 @@ class Batch(Base):
     school_id = Column(String, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False, index=True)
     subject_id = Column(String, ForeignKey("subjects.subject_id", ondelete="CASCADE"), nullable=False, index=True)
     academic_year = Column(String, nullable=False)
+    # One batch name per school, case-insensitive (batch_id itself stays globally unique)
+    __table_args__ = (Index("uq_batches_school_name", "school_id", func.lower(batch_name), unique=True),)
 
     def to_dict(self):
         return {"batch_id": self.batch_id, "batch_name": self.batch_name, "school_id": self.school_id, "subject_id": self.subject_id, "academic_year": self.academic_year}

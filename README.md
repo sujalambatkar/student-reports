@@ -94,7 +94,9 @@ One PDF takes about 30 ms, so `POST /report/generate` and `/report/generate-from
 
 ## Bulk import (Excel/CSV)
 
-`POST /admin/bulk-import` is **all-or-nothing** by default: if any row has a problem (missing field, outside the admin's org/lab, a lab/school/batch that already belongs to a different parent), nothing is written and every problem is returned so the file can be fixed and re-uploaded. Add `?skip_errors=true` to import the valid rows and report the rest. Each row is atomic either way, and imports run one at a time. Students already in a batch are reported as skipped, not as errors.
+**Batch names are unique per school** (case-insensitive), so two schools can both have `Robotics_2025_G7B_B1`. New batches get the id `<school_id>_<name>`; batches created earlier keep their old name-only id, and imports/`POST /admin/batches` find them by school + name. The database enforces it (`uq_batches_school_name`).
+
+`POST /admin/bulk-import` is **all-or-nothing** by default: if any row has a problem (missing field, outside the admin's org/lab, a lab/school that already belongs to a different parent, or a batch name already used in that school for a different subject), nothing is written and every problem is returned so the file can be fixed and re-uploaded. Add `?skip_errors=true` to import the valid rows and report the rest. Each row is atomic either way, and imports run one at a time. Students already in a batch are reported as skipped, not as errors.
 
 ## Running locally
 
