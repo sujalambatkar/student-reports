@@ -93,9 +93,26 @@ def decode_token(token: str) -> dict:
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
-def get_current_user(request: Request, credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme)) -> dict:
+def _user_from_token(token: str, db: Session) -> dict:
+    """Validate the signature AND that the session is still alive on the server.
+
+    The JWT is only a pointer to a user row: the account must still exist and the token's version must equal the
+    user's current token_version (bumped by logout / password reset). Role and org/lab come from the row, not from
+    the claims, so a deleted or re-scoped user loses the old access immediately instead of when the token expires."""
+    claims = decode_token(token)
+    user = db.query(User).filter(User.email == claims.get("email")).first()
+    # tokens issued before token_version existed carry no "tv" and are read as version 0
+    # "uid" ties the token to the account row (ids are never reused), so deleting a user and re-creating the same email
+    # does not bring the old token back to life with the new account's fresh token_version.
+    if user is None or claims.get("tv", 0) != user.token_version or claims.get("uid", user.id) != user.id:
+        raise HTTPException(status_code=401, detail="Session is no longer valid. Please log in again.")
+    claims.update(email=user.email, role=user.role, org_id=user.assigned_org_id or "", lab_id=user.assigned_lab_id or "")
+    return claims
+
+def get_current_user(request: Request, credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+                     db: Session = Depends(get_db)) -> dict:
     if credentials:  # explicit header: not sent automatically by browsers, so no CSRF risk
-        return decode_token(credentials.credentials)
+        return _user_from_token(credentials.credentials, db)
     token = request.cookies.get(COOKIE_NAME)
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -103,7 +120,11 @@ def get_current_user(request: Request, credentials: Optional[HTTPAuthorizationCr
     # a custom header cannot be added cross-site without a CORS preflight, which only CORS_ORIGINS pass.
     if request.method not in SAFE_METHODS and request.headers.get(CSRF_HEADER) != CSRF_VALUE:
         raise HTTPException(status_code=403, detail="Missing X-Requested-With header")
-    return decode_token(token)
+    return _user_from_token(token, db)
+
+def revoke_sessions(db: Session, email: str) -> None:
+    """Invalidate every token ever issued to this user (atomic increment, safe under concurrent requests)."""
+    db.query(User).filter(User.email == email).update({User.token_version: User.token_version + 1})
 
 def require_superadmin(user: dict = Depends(get_current_user)):
     if user.get("role") != "superadmin":
@@ -193,7 +214,7 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
     db.query(LoginAttempt).filter(LoginAttempt.email == email_key).delete()
     db.commit()
     token = create_token({
-        "email": user.email, "role": user.role,
+        "email": user.email, "role": user.role, "tv": user.token_version, "uid": user.id,
         "org_id": user.assigned_org_id or "", "lab_id": user.assigned_lab_id or "",
     })
     response.set_cookie(COOKIE_NAME, token, max_age=ACCESS_TOKEN_EXPIRE_HOURS * 3600, **COOKIE)
@@ -206,8 +227,16 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
     return body_out
 
 @router.post("/logout")
-def logout(response: Response):
-    """Ends the browser session by expiring the cookie (the token itself stays valid until it expires)."""
+def logout(request: Request, response: Response, credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+           db: Session = Depends(get_db)):
+    """Expires the cookie AND revokes the session on the server: the token (even a copy of it) stops working at once.
+    Revocation is per user, so it also ends that user's other sessions. Without a valid session this just clears the cookie."""
+    try:
+        user = get_current_user(request, credentials, db)
+        revoke_sessions(db, user["email"])
+        db.commit()
+    except HTTPException:
+        pass  # no/expired/already-revoked session, or a cookie request without the CSRF header: nothing to revoke
     response.delete_cookie(COOKIE_NAME, **{k: v for k, v in COOKIE.items() if k != "httponly"})
     return {"message": "Logged out"}
 
@@ -308,6 +337,7 @@ def reset_password(body: ResetPasswordRequest, current_user: dict = Depends(requ
     if len(body.new_password) < MIN_PASSWORD_LENGTH or len(body.new_password.encode()) > 72:
         raise HTTPException(status_code=400, detail=f"Password must be {MIN_PASSWORD_LENGTH}-72 characters long")
     target.password = hash_password(body.new_password)
+    revoke_sessions(db, target.email)  # whoever holds the old password's sessions is signed out
     db.query(LoginAttempt).filter(LoginAttempt.email == target.email.lower()).delete()  # lift any lockout
     db.commit()
     return {"message": "Password reset successfully"}

@@ -88,6 +88,8 @@ class User(Base):
     # RESTRICT (not SET NULL): an admin with no org/lab is unrestricted, so a deleted org must never null this out
     assigned_org_id = Column(String, ForeignKey("organizations.org_id", ondelete="RESTRICT"), nullable=True, index=True)
     assigned_lab_id = Column(String, ForeignKey("labs.lab_id", ondelete="RESTRICT"), nullable=True, index=True)
+    # Bumped to invalidate every token issued so far (logout, password reset); tokens carry the value they were issued at
+    token_version = Column(Integer, nullable=False, default=0, server_default="0")
 
     def to_dict(self, include_password=False):
         d = {

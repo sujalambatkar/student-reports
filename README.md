@@ -45,7 +45,7 @@ The browser app signs in with an **httpOnly cookie** (`access_token`, 8 hours): 
 
 - **CSRF:** because browsers attach cookies automatically, every state-changing request authenticated by cookie must carry `X-Requested-With: XMLHttpRequest` (the frontend's axios client adds it). Browsers cannot add that header on a cross-site request unless the API's CORS policy allows the origin.
 - **Scripts and API clients** can send `Authorization: Bearer <token>` instead (no CSRF header needed) and get the token from `POST /auth/login` with the header `X-Auth-Mode: bearer`.
-- `POST /auth/logout` expires the cookie. The token itself is stateless and stays valid until it expires, so a copied token is not revoked by logging out.
+- **Revocation:** a token is only a pointer to a user row. Each request checks that the account still exists and that the token's `tv` (token version) equals `users.token_version`; role and org/lab are read from the row, not the token. `POST /auth/logout` expires the cookie **and** bumps the version, so a copied token stops working at once; so does a password reset (`/auth/reset-password`), and a deleted user loses access immediately (tokens also carry the row id, so re-creating the same email does not revive them). Revocation is per user: logging out ends that user's sessions on every device. Costs one indexed user lookup per request. Logout only revokes when it is authenticated like any other request (cookie requests need the `X-Requested-With` header), so it cannot be forged cross-site.
 - **Deployment:** see [Deploying: CORS, cookies and the API URL](#deploying-cors-cookies-and-the-api-url).
 
 ### Deploying: CORS, cookies and the API URL
