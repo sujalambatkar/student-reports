@@ -28,7 +28,7 @@ export default function LoginPage() {
     setError("");
     try {
       const res = await API.post("/auth/login", { email, password });
-      saveAuth(res.data.token, res.data.role, res.data.email, res.data.org_id, res.data.lab_id);
+      saveAuth(res.data.role, res.data.email, res.data.org_id, res.data.lab_id);
       // Redirect based on role
       if (res.data.role === "teacher") {
         router.push("/teacher");

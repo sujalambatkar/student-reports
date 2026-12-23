@@ -11,7 +11,7 @@ import {
 } from "@/lib/api";
 
 import { withAuth } from "@/lib/withAuth";
-import { clearAuth } from "@/lib/auth";
+import { logout } from "@/lib/auth";
 import { useRouter } from "next/navigation";
 
 function AdminPage() {
@@ -405,7 +405,7 @@ function AdminPage() {
         <div className="flex items-center gap-2 sm:gap-4">
           <Link href="/reports" className="text-xs sm:text-sm text-blue-600 font-semibold hover:text-blue-700 transition">View Reports</Link>
           <Link href="/users" className="text-xs sm:text-sm text-gray-500 hover:text-blue-600 transition">Users</Link>
-          <button onClick={() => { clearAuth(); router.push("/login"); }} className="text-xs sm:text-sm text-red-400 hover:text-red-600 font-semibold transition">Logout</button>
+          <button onClick={() => { logout().finally(() => router.push("/login")); }} className="text-xs sm:text-sm text-red-400 hover:text-red-600 font-semibold transition">Logout</button>
           <Link href="/teacher" className="text-xs sm:text-sm text-gray-500 hover:text-blue-600 transition">Teacher</Link>
         </div>
       </div>

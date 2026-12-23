@@ -7,10 +7,11 @@ def login(client, email, password):
     return client.post("/auth/login", json={"email": email, "password": password})
 
 
-def test_login_success_returns_token_and_role(client):
+def test_login_success_returns_role_and_starts_a_session(client):
     r = login(client, SA_EMAIL, SA_PASSWORD)
     assert r.status_code == 200
-    assert r.json()["role"] == "superadmin" and r.json()["token"]
+    assert r.json()["role"] == "superadmin" and "token" not in r.json()  # the token lives in the httpOnly cookie
+    assert client.get("/auth/me").json()["email"] == SA_EMAIL
 
 
 def test_wrong_password_and_unknown_email_look_identical(client):

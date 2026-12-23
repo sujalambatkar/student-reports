@@ -39,6 +39,15 @@ Roles are `superadmin`, `admin` and `teacher`. The JWT carries role, org and lab
 - admin or teacher with an org and/or lab: limited to it
 - teacher with nothing assigned: no access
 
+### Sessions
+
+The browser app signs in with an **httpOnly cookie** (`access_token`, 8 hours): JavaScript, and therefore any XSS, cannot read it. `localStorage` only holds display hints (role, email), never a credential; the server decides every permission, and `withAuth` asks `GET /auth/me` on each protected page.
+
+- **CSRF:** because browsers attach cookies automatically, every state-changing request authenticated by cookie must carry `X-Requested-With: XMLHttpRequest` (the frontend's axios client adds it). Browsers cannot add that header on a cross-site request unless the API's CORS policy allows the origin.
+- **Scripts and API clients** can send `Authorization: Bearer <token>` instead (no CSRF header needed) and get the token from `POST /auth/login` with the header `X-Auth-Mode: bearer`.
+- `POST /auth/logout` expires the cookie. The token itself is stateless and stays valid until it expires, so a copied token is not revoked by logging out.
+- **Deployment:** serve the app and the API over HTTPS on the **same registrable domain** (e.g. `app.example.com` and `api.example.com`) and keep the defaults (`COOKIE_SAMESITE=lax`, `COOKIE_SECURE=auto`: Secure unless every CORS origin is localhost). Completely separate domains need `COOKIE_SAMESITE=none` and `COOKIE_SECURE=true`, and some browsers block such third-party cookies. `CORS_ORIGINS` must list the exact frontend origin(s). Set `COOKIE_DOMAIN=.example.com` if the cookie must be shared across subdomains.
+
 ### Login protection
 
 - 5 failed logins for one email in 15 minutes lock that email for the rest of the window (HTTP 429); 30 failures from one IP are blocked too. A successful login or an admin password reset clears the lock.

@@ -2,8 +2,11 @@ PASSWORD = "test-password-123"
 
 
 def auth(client, email, password=PASSWORD):
-    r = client.post("/auth/login", json={"email": email, "password": password})
+    """Log in the way scripts do (token in the body via X-Auth-Mode) and return Bearer headers.
+    The cookie the server also sets is discarded so one user's login never authenticates another user's request."""
+    r = client.post("/auth/login", json={"email": email, "password": password}, headers={"X-Auth-Mode": "bearer"})
     assert r.status_code == 200, r.text
+    client.cookies.clear()
     return {"Authorization": f"Bearer {r.json()['token']}"}
 
 

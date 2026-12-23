@@ -8,7 +8,7 @@ import {
 } from "@/lib/api";
 
 import { withAuth } from "@/lib/withAuth";
-import { clearAuth } from "@/lib/auth";
+import { logout } from "@/lib/auth";
 import { useRouter } from "next/navigation";
 
 function formatQuestionKey(key: string): string {
@@ -324,7 +324,7 @@ function TeacherPage() {
         </div>
         <div className="flex items-center gap-2 sm:gap-4">
           <Link href="/reports" className="text-xs sm:text-sm text-blue-600 font-semibold hover:text-blue-700 transition">Reports</Link>
-          <button onClick={() => { clearAuth(); router.push("/login"); }} className="text-xs sm:text-sm text-red-400 hover:text-red-600 font-semibold transition">Logout</button>
+          <button onClick={() => { logout().finally(() => router.push("/login")); }} className="text-xs sm:text-sm text-red-400 hover:text-red-600 font-semibold transition">Logout</button>
         </div>
       </div>
 

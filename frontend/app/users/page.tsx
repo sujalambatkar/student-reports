@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { getUsers, createUser, deleteUser, resetPassword, getAllOrgs, getAllLabs } from "@/lib/api";
-import { getRole, getEmail, clearAuth } from "@/lib/auth";
+import { getRole, getEmail, logout } from "@/lib/auth";
 import { withAuth } from "@/lib/withAuth";
 import { useRouter } from "next/navigation";
 
@@ -80,8 +80,7 @@ function UsersPage() {
   };
 
   const handleLogout = () => {
-    clearAuth();
-    router.push("/login");
+    logout().finally(() => router.push("/login"));
   };
 
   const roleBadge: Record<string, string> = {

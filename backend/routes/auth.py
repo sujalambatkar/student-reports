@@ -1,6 +1,7 @@
-from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query
+from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query, Header
 from routes.pagination import capped
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from typing import Optional
 from sqlalchemy.orm import Session
 from models.pg_database import get_db
 from models.pg_models import User, Lab, Organization, LoginAttempt
@@ -32,7 +33,34 @@ MAX_FAILS_PER_IP = 30       # many different emails from one address
 MIN_PASSWORD_LENGTH = 12
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-bearer_scheme = HTTPBearer()
+# The browser app authenticates with an httpOnly cookie, so JavaScript (and therefore XSS) can never read the token.
+# Scripts, tests and other non-browser clients may still send "Authorization: Bearer <token>".
+COOKIE_NAME = "access_token"
+CSRF_HEADER, CSRF_VALUE = "x-requested-with", "XMLHttpRequest"
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _cookie_settings() -> dict:
+    """Cookie attributes from the environment.
+    COOKIE_SECURE   true | false | auto (default: secure unless every CORS origin is localhost)
+    COOKIE_SAMESITE lax (default) | strict | none. Use lax when the app and API share a registrable domain
+                    (app.example.com + api.example.com); 'none' is for fully separate domains and needs Secure.
+    COOKIE_DOMAIN   optional, e.g. .example.com"""
+    origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
+    local = all(o.startswith(("http://localhost", "http://127.0.0.1")) for o in origins)
+    flag = os.getenv("COOKIE_SECURE", "auto").strip().lower()
+    secure = (not local) if flag == "auto" else flag in ("1", "true", "yes")
+    samesite = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
+    if samesite not in ("lax", "strict", "none"):
+        raise RuntimeError("COOKIE_SAMESITE must be lax, strict or none")
+    if samesite == "none" and not secure:
+        raise RuntimeError("COOKIE_SAMESITE=none requires COOKIE_SECURE=true (browsers drop such cookies)")
+    return {"httponly": True, "secure": secure, "samesite": samesite, "path": "/",
+            "domain": os.getenv("COOKIE_DOMAIN") or None}
+
+
+COOKIE = _cookie_settings()
+bearer_scheme = HTTPBearer(auto_error=False)
 
 # --- Models ---
 class LoginRequest(BaseModel):
@@ -64,8 +92,17 @@ def decode_token(token: str) -> dict:
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
-def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)) -> dict:
-    return decode_token(credentials.credentials)
+def get_current_user(request: Request, credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme)) -> dict:
+    if credentials:  # explicit header: not sent automatically by browsers, so no CSRF risk
+        return decode_token(credentials.credentials)
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    # Cookies ARE sent automatically, so state-changing requests must prove they come from our own frontend:
+    # a custom header cannot be added cross-site without a CORS preflight, which only CORS_ORIGINS pass.
+    if request.method not in SAFE_METHODS and request.headers.get(CSRF_HEADER) != CSRF_VALUE:
+        raise HTTPException(status_code=403, detail="Missing X-Requested-With header")
+    return decode_token(token)
 
 def require_superadmin(user: dict = Depends(get_current_user)):
     if user.get("role") != "superadmin":
@@ -131,7 +168,8 @@ def _too_many_failures(db: Session, email: str, ip: str) -> bool:
     return by_email >= MAX_FAILS_PER_EMAIL or by_ip >= MAX_FAILS_PER_IP
 
 @router.post("/login")
-def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)):
+def login(body: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db),
+          x_auth_mode: str = Header("")):
     email_key = body.email.strip().lower()
     ip = request.client.host if request.client else "unknown"
 
@@ -157,10 +195,20 @@ def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)):
         "email": user.email, "role": user.role,
         "org_id": user.assigned_org_id or "", "lab_id": user.assigned_lab_id or "",
     })
-    return {
-        "token": token, "role": user.role, "email": user.email,
+    response.set_cookie(COOKIE_NAME, token, max_age=ACCESS_TOKEN_EXPIRE_HOURS * 3600, **COOKIE)
+    body_out = {
+        "role": user.role, "email": user.email,
         "org_id": user.assigned_org_id or "", "lab_id": user.assigned_lab_id or "",
     }
+    if x_auth_mode.lower() == "bearer":  # scripts/tests that cannot use cookies ask for the token explicitly
+        body_out["token"] = token
+    return body_out
+
+@router.post("/logout")
+def logout(response: Response):
+    """Ends the browser session by expiring the cookie (the token itself stays valid until it expires)."""
+    response.delete_cookie(COOKIE_NAME, **{k: v for k, v in COOKIE.items() if k != "httponly"})
+    return {"message": "Logged out"}
 
 @router.post("/create-user")
 def create_user(body: CreateUserRequest, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):

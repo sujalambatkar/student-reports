@@ -1,25 +1,25 @@
 import axios from "axios";
 
+// The session is an httpOnly cookie: the browser attaches it, so no token is stored or read here.
+// X-Requested-With is required by the server on every state-changing request (CSRF protection): browsers cannot
+// add a custom header to a cross-site request unless the server's CORS policy allows that origin.
 const API = axios.create({
   baseURL: process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000",
+  withCredentials: true,
+  headers: { "X-Requested-With": "XMLHttpRequest" },
 });
 
-// Automatically attach token to every request
-API.interceptors.request.use((config) => {
-  const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
-  return config;
-});
+// Tokens used to live in localStorage; drop any that an older version left in this browser.
+if (typeof window !== "undefined") localStorage.removeItem("auth_token");
 
-// If token expired, redirect to login
+// Session expired or missing: forget the UI hints and go to the login page
 API.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401 && typeof window !== "undefined") {
-      localStorage.clear();
-      window.location.href = "/login";
+    const isLoginRequest = error.config?.url === "/auth/login";
+    if (error.response?.status === 401 && !isLoginRequest && typeof window !== "undefined") {
+      ["auth_role", "auth_email", "auth_org_id", "auth_lab_id", "auth_token"].forEach((k) => localStorage.removeItem(k));
+      if (window.location.pathname !== "/login") window.location.href = "/login";
     }
     return Promise.reject(error);
   }
@@ -96,6 +96,7 @@ export const uploadRubric = (file: FormData) => API.post("/admin/upload-rubric",
 
 // Auth APIs
 export const loginUser = (data: any) => API.post("/auth/login", data);
+export const logoutUser = () => API.post("/auth/logout");
 export const createUser = (data: any) => API.post("/auth/create-user", data);
 export const getUsers = () => API.get("/auth/users");
 export const deleteUser = (email: string) => API.delete(`/auth/users/${email}`);
