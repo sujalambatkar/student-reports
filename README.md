@@ -2,7 +2,7 @@
 
 A web app for generating per-student assessment report PDFs. Teachers pick a student and subject, record rubric-based results, and the backend renders a PDF report. Admins manage the organisation structure, users and bulk student imports.
 
-- **Backend:** FastAPI, SQLAlchemy 2, PostgreSQL, Alembic, JWT auth, ReportLab (PDF)
+- **Backend:** FastAPI, SQLAlchemy 2, PostgreSQL, Alembic, JWT sessions in an httpOnly cookie, ReportLab (PDF)
 - **Frontend:** Next.js 16, React 19, Tailwind 4
 
 ## Data this application holds
@@ -24,7 +24,7 @@ Organization -> Lab -> School -> Subject / Batch -> Student -> Report
 | `batches` | Class batches at a school for a subject, per academic year | Low |
 | `students` | **Student ID, full name**, school, batch, subject, academic year | **Personal data (minors)** |
 | `reports` | **Per-student assessment**: selected phases, rubric answers/scores (JSON), teacher remark, status (`draft`/`generated`), and the generated **PDF** (base64 in the DB) | **Personal data (minors)** |
-| `users` | Staff accounts: **email, bcrypt password hash**, role (`superadmin`/`admin`/`teacher`), assigned org/lab | Personal data + credentials |
+| `users` | Staff accounts: **email, bcrypt password hash**, role (`superadmin`/`admin`/`teacher`), assigned org/lab, `token_version` (session revocation) | Personal data + credentials |
 | `report_jobs` | Progress of background "generate all drafts" runs: batch, who started it, counts, error messages (student names) | Low |
 | `login_attempts` | Failed logins (lowercased email, client IP, time) used to throttle brute-force attempts; cleared on success | Low (contains emails) |
 | `rubric_subjects`, `rubric_phases`, `rubric_questions`, `rubric_responses` | The assessment rubric: subjects, phases, questions, answer options and scores | Low |
@@ -33,7 +33,7 @@ Reports are stored once, as base64 text in `reports.pdf_base64`, and served on d
 
 ### Access model
 
-Roles are `superadmin`, `admin` and `teacher`. The JWT carries role, org and lab. Access is scoped by organisation and lab (see `backend/routes/access.py`):
+Roles are `superadmin`, `admin` and `teacher`. The JWT only identifies the user; role, org and lab are read from the `users` row on every request, so changes apply at once. Access is scoped by organisation and lab (see `backend/routes/access.py`):
 
 - superadmin, and an admin with no org/lab: unrestricted
 - admin or teacher with an org and/or lab: limited to it
@@ -68,7 +68,6 @@ Cookie login only works when the browser is willing to send the cookie on reques
 - *Reverse proxy*: forward `Origin` untouched, don't add a second `Access-Control-Allow-Origin`, and run uvicorn with `--proxy-headers` (see Login protection).
 - *Symptoms*: a browser console "blocked by CORS policy" or a preflight without `Access-Control-Allow-Origin` means `CORS_ORIGINS` doesn't exactly match the page's origin; login works but every later call is `401` means the cookie isn't being stored or sent (SameSite/Secure/domain).
 
-
 ### Login protection
 
 - 5 failed logins for one email in 15 minutes lock that email for the rest of the window (HTTP 429); 30 failures from one IP are blocked too. A successful login or an admin password reset clears the lock.
@@ -90,13 +89,16 @@ One PDF takes about 30 ms, so `POST /report/generate` and `/report/generate-from
 - **Tables** (`GET /admin/students`, `GET /report/filter`): `page` (from 1) and `limit` (students: default 50, max 200; reports: default 20, max 100). They return `{students|reports, total, page, pages}`. `/admin/students` also filters by `org_id`, `lab_id`, `school_id`, `academic_year`, `subject_id`, `batch_id` and `search`.
 - **Plain lists** (`/admin/organizations|labs|schools|subjects|batches`, `/auth/users`, `/report/all`): still a JSON array, but capped by `limit` (default and max 1000; users and `/report/all` 500) with `offset`. The full size is in the `X-Total-Count` response header, which CORS exposes.
 - `GET /teacher/search-student` returns at most 20 matches (`limit` up to 50).
+- In the UI, the admin Students tab, the overview "Students" card (Previous/Next, "Showing 51–100 of 130") and the Reports page all page through the server.
 - Out-of-range values (`limit` over the max, `page` below 1) return 422.
 
 ## Bulk import (Excel/CSV)
 
-**Batch names are unique per school** (case-insensitive), so two schools can both have `Robotics_2025_G7B_B1`. New batches get the id `<school_id>_<name>`; batches created earlier keep their old name-only id, and imports/`POST /admin/batches` find them by school + name. The database enforces it (`uq_batches_school_name`).
-
 `POST /admin/bulk-import` is **all-or-nothing** by default: if any row has a problem (missing field, outside the admin's org/lab, a lab/school that already belongs to a different parent, or a batch name already used in that school for a different subject), nothing is written and every problem is returned so the file can be fixed and re-uploaded. Add `?skip_errors=true` to import the valid rows and report the rest. Each row is atomic either way, and imports run one at a time. Students already in a batch are reported as skipped, not as errors.
+
+In the admin page the **"Skip bad rows and import the rest"** checkbox next to Upload sends `skip_errors=true` (off by default). A cancelled import shows "Nothing was imported" with every problem listed; a partial import shows the result counts plus the rows that were not imported.
+
+**Batch names are unique per school** (case-insensitive), so two schools can both have `Robotics_2025_G7B_B1`. New batches get the id `<school_id>_<name>`; batches created earlier keep their old name-only id, and imports and `POST /admin/batches` find them by school + name. The database enforces it (`uq_batches_school_name`).
 
 ## Running locally
 
@@ -124,9 +126,24 @@ npm install
 npm run dev
 ```
 
+`NEXT_PUBLIC_API_URL` is read when the app is **built**: `npm run build` fails if it is missing, and changing it later needs a rebuild (see [Deploying](#deploying-cors-cookies-and-the-api-url)).
+
 ## Tests
 
-`cd backend && pip install -r requirements-dev.txt && pytest` runs 150 tests against a throwaway database (see [backend/README.md](backend/README.md#tests)).
+`cd backend && pip install -r requirements-dev.txt && pytest` runs 225 tests against a throwaway database (see [backend/README.md](backend/README.md#tests)). The frontend has no automated tests; its checks are `npx tsc --noEmit` and, before a release, a manual click-through (login, logout, upload, pagination, PDF job).
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests: **backend** `pytest` against a `postgres:16` service container (this also applies every migration to an empty database) and **frontend** `npm ci` + `tsc --noEmit` on Node 22. ESLint is not run in CI yet because of the existing lint errors below.
+
+## Known issues
+
+- **Lint:** `npx eslint .` reports 93 problems (84 errors, 9 warnings), mostly `no-explicit-any` and `react-hooks/set-state-in-effect` in `app/admin`, `app/teacher`, `app/reports`, `app/users`, `lib/withAuth.tsx`. `lib/api.ts` is clean. Once these are fixed, add `npm run lint` to the CI frontend job.
+- **Teacher page:** the "Bulk Import Students → Upload File" card always fails for teachers (the endpoint is admin-only, 403) and the page can only say "Import failed — check your file format!". Hide the card for teachers or show the server's message.
+- **Teacher page:** a session revoked while Quick Search is in use logs an uncaught `Request failed with status code 401` in the console; the redirect to `/login` still works.
+- **Reports page:** before drafts are generated, each draft appears twice (in the "pending" panel and as a "Draft" card).
+- **Logout** ends the user's sessions on every device (see decision 14 in DECISIONS.md).
+- Bulk import derives `school_id` from the school name alone, so school names are still globally unique ids (batch names are not).
 
 ## Further reading
 

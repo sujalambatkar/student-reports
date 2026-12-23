@@ -3,53 +3,54 @@
 ## Project Structure
 
 ```
-student-report-app/
+student-reports/
 │
+├── README.md                           ← Overview, data held, sessions, deployment, running, tests
 ├── DECISIONS.md                        ← This file
+├── .github/workflows/ci.yml            ← CI: backend pytest (Postgres service container) + frontend tsc
 │
-├── backend/                            ← FastAPI Python backend
-│   ├── main.py                         ← App entry point, router mounting, CORS, DB init, superadmin seed
-│   ├── .env                            ← Environment variables (not committed to git)
-│   ├── .env.example                    ← Template for environment variables
+├── backend/                            ← FastAPI Python backend (see backend/README.md)
+│   ├── main.py                         ← App entry: schema-revision check, superadmin seed, CORS, routers
+│   ├── config.py                       ← Shared settings parsing (CORS_ORIGINS validation)
+│   ├── .env / .env.example             ← Environment variables (.env is not committed)
+│   ├── alembic.ini, alembic/versions/  ← Migrations 0001-0006 (the schema is owned by Alembic)
 │   │
 │   ├── models/
 │   │   ├── pg_database.py              ← SQLAlchemy engine + session setup
-│   │   └── pg_models.py                ← All database table definitions (ORM models)
+│   │   └── pg_models.py                ← All table definitions (ORM models)
 │   │
 │   ├── schemas/
 │   │   └── report_schema.py            ← Pydantic models for report request validation
 │   │
 │   ├── routes/
-│   │   ├── auth.py                     ← Login, JWT, user creation, role guards
+│   │   ├── auth.py                     ← Login (throttled), cookie/Bearer sessions, revocation, users, role guards
+│   │   ├── access.py                   ← Org/lab scope + ownership checks used by every route
 │   │   ├── admin.py                    ← CRUD for orgs/labs/schools/subjects/batches/students, bulk import, rubric upload
-│   │   ├── teacher.py                  ← Read-only cascading dropdowns (scoped by teacher's org/lab)
-│   │   └── report.py                   ← PDF generation, save draft, generate from draft, report filtering
+│   │   ├── batch_ids.py                ← Batch identity: unique name per school, old/new id lookup
+│   │   ├── pagination.py               ← Page/limit helpers and caps
+│   │   ├── teacher.py                  ← Read-only cascading dropdowns (scoped by the user's org/lab)
+│   │   └── report.py                   ← PDF generation, drafts, background batch jobs, report filtering
 │   │
-│   ├── assets/
-│   │   └── grok_logo.png               ← Logo embedded in generated PDFs
-│   │
+│   ├── tests/                          ← pytest suite (225 tests, throwaway PostgreSQL database)
+│   └── assets/grok_logo.png            ← Logo embedded in generated PDFs
 │
 └── frontend/                           ← Next.js 16 TypeScript frontend
+    ├── next.config.ts                  ← Fails `next build` if NEXT_PUBLIC_API_URL is missing/malformed
     ├── app/
     │   ├── layout.tsx                  ← Root layout
-    │   ├── page.tsx                    ← Root route — auth-aware redirect to /login or dashboard
-    │   ├── login/
-    │   │   └── page.tsx                ← Login page
-    │   ├── teacher/
-    │   │   └── page.tsx                ← Teacher assessment form (fill rubric, save draft, generate PDF)
-    │   ├── admin/
-    │   │   └── page.tsx                ← Admin panel (manage orgs/labs/schools/students/rubrics)
-    │   ├── reports/
-    │   │   └── page.tsx                ← View, filter, download, and manage generated reports
-    │   └── users/
-    │       └── page.tsx                ← User management (create/delete/reset password)
+    │   ├── page.tsx                    ← Root route: redirect to /login or the role's dashboard
+    │   ├── login/page.tsx              ← Login page
+    │   ├── teacher/page.tsx            ← Teacher assessment form (fill rubric, save draft, generate PDF)
+    │   ├── admin/page.tsx              ← Admin panel (entities, bulk import, rubrics, paged student lists)
+    │   ├── reports/page.tsx            ← View, filter, page through, download and generate reports
+    │   └── users/page.tsx              ← User management (create/delete/reset password)
     │
     ├── lib/
-    │   ├── api.ts                      ← Axios instance with auth interceptors + all API call functions
-    │   ├── auth.ts                     ← localStorage helpers for token/role/email/org/lab
-    │   └── withAuth.tsx                ← HOC that guards pages by role, redirects if unauthorized
+    │   ├── api.ts                      ← Axios client (cookie + CSRF header, 401 handling) and typed API calls
+    │   ├── auth.ts                     ← localStorage display hints (role/email/org/lab): never a credential
+    │   └── withAuth.tsx                ← HOC: asks GET /auth/me, redirects if not logged in or role not allowed
     │
-    └── .env.local                      ← NEXT_PUBLIC_API_URL (not committed to git)
+    └── .env.local                      ← NEXT_PUBLIC_API_URL (build-time; not committed)
 ```
 
 ---
@@ -62,9 +63,13 @@ labs                lab_id, lab_name, org_id
 schools             school_id, school_name, lab_id, medium
 subjects            subject_id, subject_name, school_id, academic_year
 batches             batch_id, batch_name, school_id, subject_id, academic_year
+                    (unique: batch_id; and (school_id, lower(batch_name)) = one name per school)
 students            student_id, student_name, school_id, academic_year, subject_id, batch_id
 
-users               email, password (bcrypt), role, assigned_org_id, assigned_lab_id, created_by
+users               id, email, password (bcrypt), role, assigned_org_id, assigned_lab_id, created_by,
+                    token_version (bumped to revoke every session of the user)
+login_attempts      email, ip, attempted_at (failed logins; brute-force throttling)
+report_jobs         batch_id, status, total, completed, failed, errors (background PDF runs)
 
 reports             id, org_id, lab_id, school_id, academic_year, medium,
                     subject_id, subject_name, batch_id, batch_name,
@@ -102,16 +107,18 @@ rubric_responses    id, question_id (FK), response, score
 
 ---
 
-## 2. Auth: JWT stored in localStorage, not cookies
+## 2. Auth: JWT in an httpOnly cookie, CSRF header, server-side revocation
 
-**Decision:** On login, the server issues a signed JWT. The frontend stores it in `localStorage` and attaches it as a `Bearer` token on every Axios request via an interceptor.
+**Decision:** On login the server issues a signed JWT (8 hours) and sets it as an `httpOnly` cookie (`access_token`). JavaScript never sees the token. Scripts and tests can instead ask for the token in the response body (`X-Auth-Mode: bearer`) and send `Authorization: Bearer`. Every state-changing request authenticated by cookie must carry `X-Requested-With: XMLHttpRequest`. `localStorage` holds only display hints (role, email, org, lab). Full rules and deployment settings are in the README (Sessions; Deploying).
 
 **Why:**
-- Cookies require CSRF protection and same-site configuration for cross-origin deployments. Since the frontend and backend are on different ports/domains, cookie auth is more complex.
-- `localStorage` + `Authorization: Bearer` header is straightforward for a REST API consumed by a single-page app.
-- The Axios response interceptor automatically clears localStorage and redirects to `/login` on any 401, so expired tokens are handled globally without per-request logic in any component.
+- The original design kept the JWT in `localStorage`, readable by any script on the page, so one XSS bug meant stolen sessions. An `httpOnly` cookie cannot be read by JavaScript.
+- Browsers attach cookies automatically, so a custom header is required for CSRF defence: a cross-site page cannot add it without a CORS preflight, which only `CORS_ORIGINS` pass. Bearer requests need no header because browsers never add `Authorization` on their own.
+- The Axios interceptor still clears the hints and redirects to `/login` on any 401, so expired or revoked sessions are handled in one place.
 
-**Trade-off:** localStorage is vulnerable to XSS. Acceptable here because this is an internal tool with no user-generated HTML rendered unsanitized.
+**Trade-offs:**
+- Cookies need same-site deployment (see decision 19): the app and API on one registrable domain over HTTPS. Separate domains need `SameSite=None`, which some browsers block.
+- Superseded the earlier decision ("JWT in localStorage"); the revocation mechanism is decision 14.
 
 ---
 
@@ -130,7 +137,7 @@ rubric_responses    id, question_id (FK), response, score
 - `require_superadmin` — blocks admins (superadmin-only actions)
 
 **Frontend guard:**
-- `withAuth(Component, allowedRoles[])` — HOC that checks localStorage on mount and redirects if role not in allowed list. Prevents teachers from seeing the admin page client-side.
+- `withAuth(Component, allowedRoles[])` — HOC that asks `GET /auth/me` on mount and redirects to `/login` if there is no valid session, or away if the role is not in the allowed list. The role it uses comes from the server, not from `localStorage`.
 
 **Why dual enforcement:** Frontend guard is UX only — anyone can call the API directly. The real security is the backend Depends chain on every route.
 
@@ -160,7 +167,7 @@ rubric_responses    id, question_id (FK), response, score
 - The database is already backed up and survives redeploys; local disk on most hosts does not.
 - JSONB `phase_results` stores the raw teacher answers keyed by phase → question, so a draft can be regenerated into a PDF later without asking the teacher to re-fill the form.
 
-**Trade-off:** base64 is about 33% larger than raw bytes. Moving to a `BYTEA` column would remove that, but needs a schema migration (the app has no migration tool yet). `pdf_path` is kept as an unused legacy column for the same reason.
+**Trade-off:** base64 is about 33% larger than raw bytes. Moving to a `BYTEA` column would remove that, but would need a data-converting migration. `pdf_path` is kept as an unused legacy column for the same reason.
 
 ---
 
@@ -177,6 +184,8 @@ rubric_responses    id, question_id (FK), response, score
 - `ON DELETE RESTRICT` for `users.assigned_org_id` / `assigned_lab_id`: an admin with no org/lab is *unrestricted*, so deleting an org must never silently null an assignment out. The API returns 409 and asks you to reassign or delete the users first.
 - A constraint violation that slips through returns HTTP 409 instead of a 500.
 
+**Migrations so far:** `0001` baseline, `0002` foreign keys and indexes, `0003` `login_attempts`, `0004` `report_jobs`, `0005` `users.token_version` (decision 14), `0006` per-school unique batch names (decision 17). `0005` and `0006` were rehearsed on a copy of the real database before use, with a backup taken before the earlier ones; `0002` and `0006` check the existing data first and stop without changing anything if it already breaks the new rule. Tests apply every migration and check that models and migrations agree.
+
 **Trade-off:** the foreign keys reference the string `*_id` columns (not the integer primary keys) so no application code or API payload changed. The `rubrics` table is a leftover that no model uses; it is excluded from migrations.
 
 ---
@@ -189,7 +198,7 @@ rubric_responses    id, question_id (FK), response, score
 - Teachers may assess a student across multiple sessions. Save lets them persist partial work.
 - Using the same table means the reports page filter (`GET /report/filter`) returns both drafts and generated reports in one query — no separate draft store.
 - `POST /report/generate-from-draft/{id}` reconstructs `ReportData` from the stored JSONB, generates the PDF, updates `status` to `"generated"` in-place.
-- `POST /report/generate-all-drafts/{batch_id}` loops all drafts in a batch and generates PDFs sequentially, capturing per-student errors without aborting the whole batch.
+- `POST /report/generate-all-drafts/{batch_id}` starts a background job (decision 16) that generates every draft in the batch, capturing per-student errors without aborting the batch.
 
 ---
 
@@ -207,11 +216,12 @@ rubric_responses    id, question_id (FK), response, score
 
 ## 8. Teacher Scoping: Assigned org_id + lab_id on the User Record
 
-**Decision:** Each teacher user has `assigned_org_id` and `assigned_lab_id` stored on their `User` row. These are embedded into the JWT payload at login and used by teacher routes to filter data.
+**Decision:** Each teacher user has `assigned_org_id` and `assigned_lab_id` stored on their `User` row. Every route filters by them (`routes/access.py`).
 
 **Why:**
 - Without scoping, a teacher could fetch students from any school in the system.
-- Embedding org/lab in the JWT means every request is self-contained — no extra DB lookup to find "which org does this teacher belong to."
+- Role and org/lab are read from the user's row on every request (decision 14), not trusted from the JWT, so a re-scoped or deleted user loses the old access immediately. The cost is one indexed lookup per request.
+- Scope is enforced by ownership checks on every id a client sends (a lab id, a batch id, a report id), not only on list endpoints.
 - `GET /teacher/organizations` returns only the teacher's org. `GET /teacher/labs/{org_id}` returns only the teacher's lab. Scoping cascades down the filter chain.
 
 ---
@@ -227,14 +237,17 @@ rubric_responses    id, question_id (FK), response, score
 
 ---
 
-## 10. Bulk Import: Excel with Pandas, Auto-ID Generation
+## 10. Bulk Import: Excel/CSV with Pandas, All-or-Nothing by Default
 
-**Decision:** Admin can upload an `.xlsx` file to create orgs, labs, schools, subjects, batches, and students in one shot. Student IDs are auto-generated server-side.
+**Decision:** Admin can upload an `.xlsx` (or CSV) to create orgs, labs, schools, subjects, batches, and students in one shot. Student IDs are generated server-side. By default the import is **all-or-nothing**: if any row has a problem, nothing is written and every problem is returned. `?skip_errors=true` (the "Skip bad rows and import the rest" checkbox in the admin UI) imports the valid rows and lists the rest.
 
 **Why:**
 - Field teams register hundreds of students at once. A manual form per student is impractical.
-- Pandas reads the Excel, validates required columns, and processes row-by-row. Rows that fail (duplicate, missing field) are collected as errors/skipped and returned — the import does not abort on first failure.
-- Student ID format: `SS-{SCHOOL_ABBR}-{GRADE}-{NNNN}` (e.g. `SS-GNR-267A-0001`). Abbreviation is computed from school name initials; sequence is the next available number for that prefix. This ensures IDs are stable and meaningful to field staff.
+- The earlier design committed row by row, so a failure part-way left a half-imported file that was hard to fix and re-upload (the good rows then came back as "already exists"). All-or-nothing lets the user fix the file and upload it again.
+- Each row is its own savepoint either way, so a failing row never leaves a half-created org/lab/school/batch behind, and imports run one at a time (advisory lock) so concurrent uploads cannot collide on generated ids.
+- Rows outside the admin's org/lab are errors, not silently imported.
+- Student ID format: `SS-{SCHOOL_ABBR}-{GRADE}-{NNNN}` (e.g. `SS-GNR-267A-0001`). Abbreviation is computed from school name initials; sequence is the next available number for that prefix, so IDs stay unique across imports.
+- Batches are looked up by school and name (decision 17).
 
 ---
 
@@ -251,7 +264,7 @@ rubric_responses    id, question_id (FK), response, score
 
 ## 12. Root Route: Auth-Aware Redirect
 
-**Decision:** `/` does not render any UI. It checks localStorage for a token and role, then `router.replace()`s to `/teacher`, `/admin`, or `/login`. A spinner is shown during the check.
+**Decision:** `/` does not render any UI. It reads the role hint from localStorage, then `router.replace()`s to `/teacher`, `/admin`, or `/login`. A spinner is shown during the check. The hint is only for routing: the destination page asks the server (`GET /auth/me`) and sends the user to `/login` if the session is not valid.
 
 **Why:**
 - On deployment, the first page a user sees should be the login screen, not a landing page with unprotected links.
@@ -259,11 +272,84 @@ rubric_responses    id, question_id (FK), response, score
 
 ---
 
-## 13. No Database Migrations: Manual ALTER TABLE
+## 13. (Superseded) No Database Migrations: Manual ALTER TABLE
 
-**Decision:** SQLAlchemy's `Base.metadata.create_all()` runs on startup to create tables that don't exist. For changes to existing tables (adding columns), raw `ALTER TABLE` SQL is run manually.
+Originally the app ran `create_all()` on startup and schema changes were manual `ALTER TABLE` statements. This was replaced by Alembic migrations and foreign keys; see decision 5b. The app now refuses to start against a database that is not at the latest revision.
+
+---
+
+## 14. Server-Side Session Revocation: Per-User Token Version
+
+**Decision:** `users.token_version` (integer). Each JWT carries `tv` (the version at issue) and `uid` (the user row id). Every request loads the user and returns 401 unless the account exists, `tv` equals the current version, and `uid` matches the row. `POST /auth/logout` and `POST /auth/reset-password` increment the version; deleting a user removes the row.
 
 **Why:**
-- Alembic migrations add operational overhead (migration files, version tracking, rollback scripts) that isn't justified for a small team iterating fast.
-- `create_all()` is safe to run on every startup — it's a no-op if the table already exists.
-- The trade-off is that adding a column requires remembering to run the ALTER manually on the production database. This has been the pattern throughout development (e.g. `ALTER TABLE reports ADD COLUMN teacher_remark TEXT`, `ALTER TABLE reports ADD COLUMN status VARCHAR DEFAULT 'generated' NOT NULL`).
+- Logout used to only clear the cookie; a copied token stayed valid for 8 hours. The same was true after a password reset or after deleting a user.
+- One integer covers every case. The alternative (a token id plus a `revoked_tokens` table) needs a table that grows and a cleanup job, and still needs a second mechanism for password resets.
+- `uid` stops a deleted user's old token from working again if the same email is re-created (the version would restart at 0; row ids are never reused).
+- The logout request is authenticated like any other (cookie requests need the CSRF header), so another site cannot force-revoke a session.
+- Tokens issued before the migration have no `tv` and are read as version 0, so deploying logs nobody out.
+
+**Trade-offs:** logout ends that user's sessions on every device (per-session logout would need a per-token id). One indexed query per request.
+
+---
+
+## 15. Login Throttling, Password Rules and Superadmin Seeding
+
+**Decision:** 5 failed logins per email within 15 minutes lock that email for the rest of the window (HTTP 429 with `Retry-After`); 30 failures from one IP block that IP. Failures are stored in `login_attempts`; a success or an admin password reset clears the email's count. Passwords must be 12-72 bytes. The first superadmin comes only from `SUPERADMIN_EMAIL`/`SUPERADMIN_PASSWORD` (no defaults); weak, placeholder or too-short values stop the app from starting.
+
+**Why:**
+- The login had no brute-force protection, and a well-known default superadmin password was seeded when the environment did not set one.
+- Unknown emails are throttled and take the same time to answer as wrong passwords (a dummy hash is verified), so the login cannot be used to find out which emails exist.
+- 72 is bcrypt's input limit; longer passwords would be silently truncated.
+
+**Trade-off:** an attacker can lock out a known email by failing on purpose for 15 minutes. Accepted over allowing unlimited guessing. Behind a proxy the IP limit needs `--proxy-headers`.
+
+---
+
+## 16. Pagination and Background PDF Jobs
+
+**Decision:** Table endpoints (`/admin/students`, `/report/filter`) take `page` and `limit` and return totals. Plain list endpoints stay arrays but are capped by `limit`/`offset`, with the full size in `X-Total-Count` (exposed to CORS). `POST /report/generate-all-drafts/{batch_id}` returns `202` with a job id and works in the background; the frontend polls `GET /report/jobs/{id}` and shows "Generating done/total".
+
+**Why:**
+- Lists were unbounded, so one big import made admin pages load thousands of rows. The admin Students tab, the overview "Students" card and the reports page now page through the server.
+- Generating a whole batch inside one request held the request open and risked timeouts. One PDF takes about 30 ms, so single PDFs stay synchronous.
+- Job state lives in `report_jobs`, each draft is committed on its own (progress survives a crash, one bad draft fails only itself), and only one job per batch runs at a time.
+
+**Trade-offs:** jobs run on a small thread pool inside the API process that received the request. A dead job is reported `failed` after 15 minutes without progress and can be started again. Moving to a separate worker would need a queue; not justified at this size.
+
+---
+
+## 17. Batch Names Are Unique Per School
+
+**Decision:** A batch name is unique within a school (case-insensitive), enforced by a unique index on `(school_id, lower(batch_name))`. New batches get the id `<school_id>_<name>`. Existing ids are not changed, and lookups go by school and name, which find both old and new ids.
+
+**Why:**
+- The id used to be derived from the name alone and is globally unique, so a second school could not have a batch with the same name; bulk import refused the whole file.
+- `students.batch_id` and `reports.batch_id` are foreign keys to `batches.batch_id`, and PDFs and bookmarks use it, so rewriting existing ids was risk without benefit. The frontend treats the id as an opaque key.
+- Migration `0006` only adds the index, after checking that no school already has duplicate names.
+
+**Not changed:** `school_id` is still derived from the school name in bulk import (it already refuses a name that belongs to another lab).
+
+---
+
+## 18. Tests: Real App, Throwaway Database
+
+**Decision:** The pytest suite runs the real FastAPI app in-process against a PostgreSQL database that the tests create, migrate with Alembic and drop. `backend/.env` is never read; the database name must contain `test`.
+
+**Why:** the rules worth protecting (ownership checks, cascades, transactional import, token revocation) live in the database and the HTTP layer. Mocks would not catch the failures that happened. Using the migrations to build the schema also proves they work on an empty database. Security-relevant changes were checked by deliberately breaking the code and confirming a test fails.
+
+---
+
+## 19. Deployment Configuration: Fail Fast
+
+**Decision:** `CORS_ORIGINS` is parsed in one place (`config.py`): whitespace and trailing slashes are tolerated; `*`, missing schemes, paths or an empty value stop startup. `NEXT_PUBLIC_API_URL` is inlined into the frontend bundle at build time, so `next build` fails if it is missing or not a bare origin. Cookie attributes come from `COOKIE_SECURE` (default: Secure unless every origin is localhost), `COOKIE_SAMESITE` (default `lax`) and `COOKIE_DOMAIN`.
+
+**Why:** the failures were silent. An origin with a trailing slash never matches the browser's `Origin`, a wildcard is rejected on credentialed requests, and a bundle built without the API URL calls `http://localhost:8000` in production. Each shows up in the browser as an opaque CORS or 401 error. The README section "Deploying: CORS, cookies and the API URL" lists the symptoms.
+
+---
+
+## 20. Continuous Integration
+
+**Decision:** GitHub Actions (`.github/workflows/ci.yml`) on pushes to `main` and on pull requests: the backend job runs `pytest` against a `postgres:16` service container (so it also applies every migration to an empty database), and the frontend job runs `npm ci` and `tsc --noEmit`. Permissions are read-only.
+
+**Why:** the 225 tests only protect anything if they run on every change. ESLint is not in CI yet: the project still has 93 lint problems (84 errors, 9 warnings) in files other than `lib/api.ts`, which is clean.
