@@ -54,8 +54,8 @@ function UsersPage() {
       showMsg("Please fill in all fields", "error");
       return;
     }
-    if (form.password.length < 8) {
-      showMsg("Password must be at least 8 characters long", "error");
+    if (form.password.length < 12) {
+      showMsg("Password must be at least 12 characters long", "error");
       return;
     }
     try {
@@ -97,8 +97,8 @@ function UsersPage() {
         showMsg("Please enter a new password", "error");
         return;
     }
-    if (resetPwd.length < 8) {
-        showMsg("Password must be at least 8 characters long", "error");
+    if (resetPwd.length < 12) {
+        showMsg("Password must be at least 12 characters long", "error");
         return;
     }
     setResetting(true);

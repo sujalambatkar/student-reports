@@ -186,3 +186,12 @@ class RubricResponse(Base):
     __table_args__ = (UniqueConstraint("question_id", "response"),)
 
     question = relationship("RubricQuestion", back_populates="responses")
+
+
+class LoginAttempt(Base):
+    """One row per FAILED login, used to throttle brute-force attempts (see routes/auth.py)."""
+    __tablename__ = "login_attempts"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    email = Column(String, nullable=False, index=True)  # lowercased
+    ip = Column(String, nullable=False, index=True)
+    attempted_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)

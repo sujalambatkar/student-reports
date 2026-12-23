@@ -25,6 +25,7 @@ Organization -> Lab -> School -> Subject / Batch -> Student -> Report
 | `students` | **Student ID, full name**, school, batch, subject, academic year | **Personal data (minors)** |
 | `reports` | **Per-student assessment**: selected phases, rubric answers/scores (JSON), teacher remark, status (`draft`/`generated`), and the generated **PDF** (base64 in the DB) | **Personal data (minors)** |
 | `users` | Staff accounts: **email, bcrypt password hash**, role (`superadmin`/`admin`/`teacher`), assigned org/lab | Personal data + credentials |
+| `login_attempts` | Failed logins (lowercased email, client IP, time) used to throttle brute-force attempts; cleared on success | Low (contains emails) |
 | `rubric_subjects`, `rubric_phases`, `rubric_questions`, `rubric_responses` | The assessment rubric: subjects, phases, questions, answer options and scores | Low |
 
 Reports are stored once, as base64 text in `reports.pdf_base64`, and served on demand from `GET /report/{id}/pdf`.
@@ -36,6 +37,13 @@ Roles are `superadmin`, `admin` and `teacher`. The JWT carries role, org and lab
 - superadmin, and an admin with no org/lab: unrestricted
 - admin or teacher with an org and/or lab: limited to it
 - teacher with nothing assigned: no access
+
+### Login protection
+
+- 5 failed logins for one email in 15 minutes lock that email for the rest of the window (HTTP 429); 30 failures from one IP are blocked too. A successful login or an admin password reset clears the lock.
+- Unknown emails are throttled and take the same time to answer as wrong passwords, so the login can't be used to discover which emails exist.
+- Passwords must be 12-72 characters.
+- Behind a reverse proxy the client IP is the proxy's. Run uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy ip>` so the per-IP limit sees real addresses.
 
 ## Running locally
 

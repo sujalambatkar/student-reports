@@ -1,8 +1,8 @@
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from models.pg_database import get_db
-from models.pg_models import User, Lab, Organization
+from models.pg_models import User, Lab, Organization, LoginAttempt
 from pydantic import BaseModel
 from passlib.context import CryptContext
 from jose import JWTError, jwt
@@ -23,6 +23,12 @@ if len(SECRET_KEY) < 32 or SECRET_KEY.startswith("replace_with"):
     )
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 8
+
+# Brute-force throttle: failed logins are recorded in the DB (works across workers/restarts)
+LOGIN_WINDOW = timedelta(minutes=15)
+MAX_FAILS_PER_EMAIL = 5     # then that email is locked for the rest of the window
+MAX_FAILS_PER_IP = 30       # many different emails from one address
+MIN_PASSWORD_LENGTH = 12
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 bearer_scheme = HTTPBearer()
@@ -114,11 +120,38 @@ def seed_superadmin():
         db.close()
 
 # --- Routes ---
+# bcrypt hash of a random string: verified when the email is unknown so response time doesn't reveal which emails exist
+_DUMMY_HASH = pwd_context.hash("not-a-real-password")
+
+def _too_many_failures(db: Session, email: str, ip: str) -> bool:
+    since = datetime.utcnow() - LOGIN_WINDOW
+    by_email = db.query(LoginAttempt).filter(LoginAttempt.email == email, LoginAttempt.attempted_at >= since).count()
+    by_ip = db.query(LoginAttempt).filter(LoginAttempt.ip == ip, LoginAttempt.attempted_at >= since).count()
+    return by_email >= MAX_FAILS_PER_EMAIL or by_ip >= MAX_FAILS_PER_IP
+
 @router.post("/login")
-def login(body: LoginRequest, db: Session = Depends(get_db)):
+def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)):
+    email_key = body.email.strip().lower()
+    ip = request.client.host if request.client else "unknown"
+
+    if _too_many_failures(db, email_key, ip):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts. Try again in 15 minutes.",
+            headers={"Retry-After": str(int(LOGIN_WINDOW.total_seconds()))},
+        )
+
     user = db.query(User).filter_by(email=body.email).first()
-    if not user or not verify_password(body.password, user.password):
+    ok = verify_password(body.password, user.password if user else _DUMMY_HASH) and user is not None
+    if not ok:
+        db.add(LoginAttempt(email=email_key, ip=ip))
+        # opportunistic cleanup so the table doesn't grow forever
+        db.query(LoginAttempt).filter(LoginAttempt.attempted_at < datetime.utcnow() - 24 * LOGIN_WINDOW).delete()
+        db.commit()
         raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    db.query(LoginAttempt).filter(LoginAttempt.email == email_key).delete()
+    db.commit()
     token = create_token({
         "email": user.email, "role": user.role,
         "org_id": user.assigned_org_id or "", "lab_id": user.assigned_lab_id or "",
@@ -139,8 +172,10 @@ def create_user(body: CreateUserRequest, current_user: dict = Depends(get_curren
     else:
         raise HTTPException(status_code=403, detail="Not authorized to create users")
 
-    if len(body.password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long")
+    if len(body.password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(status_code=400, detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters long")
+    if len(body.password.encode()) > 72:
+        raise HTTPException(status_code=400, detail="Password must be at most 72 bytes long")
 
     # Scope of the new user: a restricted admin can only hand out access inside their own scope
     org_id, lab_id = body.org_id, body.lab_id
@@ -217,8 +252,9 @@ def reset_password(body: ResetPasswordRequest, current_user: dict = Depends(requ
         raise HTTPException(status_code=403, detail="Cannot reset superadmin password")
     if current_user["role"] == "admin" and target.created_by != current_user["email"]:
         raise HTTPException(status_code=403, detail="You can only reset passwords of users you created")
-    if len(body.new_password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long")
+    if len(body.new_password) < MIN_PASSWORD_LENGTH or len(body.new_password.encode()) > 72:
+        raise HTTPException(status_code=400, detail=f"Password must be {MIN_PASSWORD_LENGTH}-72 characters long")
     target.password = hash_password(body.new_password)
+    db.query(LoginAttempt).filter(LoginAttempt.email == target.email.lower()).delete()  # lift any lockout
     db.commit()
     return {"message": "Password reset successfully"}
