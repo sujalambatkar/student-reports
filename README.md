@@ -25,6 +25,7 @@ Organization -> Lab -> School -> Subject / Batch -> Student -> Report
 | `students` | **Student ID, full name**, school, batch, subject, academic year | **Personal data (minors)** |
 | `reports` | **Per-student assessment**: selected phases, rubric answers/scores (JSON), teacher remark, status (`draft`/`generated`), and the generated **PDF** (base64 in the DB) | **Personal data (minors)** |
 | `users` | Staff accounts: **email, bcrypt password hash**, role (`superadmin`/`admin`/`teacher`), assigned org/lab | Personal data + credentials |
+| `report_jobs` | Progress of background "generate all drafts" runs: batch, who started it, counts, error messages (student names) | Low |
 | `login_attempts` | Failed logins (lowercased email, client IP, time) used to throttle brute-force attempts; cleared on success | Low (contains emails) |
 | `rubric_subjects`, `rubric_phases`, `rubric_questions`, `rubric_responses` | The assessment rubric: subjects, phases, questions, answer options and scores | Low |
 
@@ -44,6 +45,15 @@ Roles are `superadmin`, `admin` and `teacher`. The JWT carries role, org and lab
 - Unknown emails are throttled and take the same time to answer as wrong passwords, so the login can't be used to discover which emails exist.
 - Passwords must be 12-72 characters.
 - Behind a reverse proxy the client IP is the proxy's. Run uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy ip>` so the per-IP limit sees real addresses.
+
+## Generating PDFs
+
+One PDF takes about 30 ms, so `POST /report/generate` and `/report/generate-from-draft/{id}` stay synchronous and return the PDF. `POST /report/generate-all-drafts/{batch_id}` starts a **background job** and returns `202` with a `job_id` at once; poll `GET /report/jobs/{job_id}` for `status` (`queued`, `running`, `done`, `failed`), `total`, `completed`, `failed` and `errors`.
+
+- Each draft is committed on its own, so progress survives a crash and one bad draft only fails itself.
+- One active job per batch: starting it again returns the running job (`already_running: true`).
+- Job state is in the `report_jobs` table, so any worker can answer status requests. Jobs run on a 2-thread pool inside the API process that received the request.
+- If the process dies, the job stays `running` until it has made no progress for 15 minutes, then it is reported `failed`; start it again to finish the remaining drafts.
 
 ## Pagination and list limits
 

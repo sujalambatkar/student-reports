@@ -4,7 +4,7 @@ import Link from "next/link";
 import {
   getOrganizations, getLabs, getSchools, getAcademicYears, getSubjects, getBatches,
   getFilteredReports, downloadBatchReports, deleteReport, downloadReportPdf,
-  getPendingStudents, generateFromDraft, generateAllDrafts
+  getPendingStudents, generateFromDraft, generateAllDrafts, getGenerateJob
 } from "@/lib/api";
 
 import { withAuth } from "@/lib/withAuth";
@@ -23,6 +23,7 @@ function ReportsPage() {
   const [pendingStudents, setPendingStudents] = useState<any[]>([]);
   const [generatingDraft, setGeneratingDraft] = useState<number | null>(null);
   const [generatingAll, setGeneratingAll] = useState(false);
+  const [generateProgress, setGenerateProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
@@ -125,15 +126,29 @@ function ReportsPage() {
 
   const handleGenerateAllDrafts = async () => {
     if (!filters.batch_id) return;
+    const batchId = filters.batch_id;
     setGeneratingAll(true);
+    setGenerateProgress(null);
     try {
-      const res = await generateAllDrafts(filters.batch_id);
-      showToast(`Generated ${res.data.generated} reports!`);
+      // The server generates the PDFs in the background; poll the job until it finishes
+      let job = (await generateAllDrafts(batchId)).data;
+      while (job.status === "queued" || job.status === "running") {
+        setGenerateProgress({ done: job.completed + job.failed, total: job.total });
+        await new Promise((r) => setTimeout(r, 1000));
+        job = (await getGenerateJob(job.job_id)).data;
+      }
+      if (job.status === "failed" || job.failed > 0) {
+        const first = job.errors?.[0] ? ` First error: ${job.errors[0]}` : "";
+        showToast(`Generated ${job.completed} reports, ${job.failed} failed.${first}`, "error");
+      } else {
+        showToast(`Generated ${job.completed} reports!`);
+      }
       fetchReports(filters, 1);
-      getPendingStudents(filters.batch_id).then(r => setPendingStudents(r.data)).catch(() => setPendingStudents([]));
+      getPendingStudents(batchId).then(r => setPendingStudents(r.data)).catch(() => setPendingStudents([]));
     } catch (err: any) {
       showToast(err?.response?.data?.detail || "Failed to generate reports", "error");
     }
+    setGenerateProgress(null);
     setGeneratingAll(false);
   };
 
@@ -270,7 +285,7 @@ function ReportsPage() {
                 {generatingAll ? (
                   <>
                     <span className="inline-block w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
-                    Generating All...
+                    {generateProgress ? `Generating ${generateProgress.done}/${generateProgress.total}...` : "Generating All..."}
                   </>
                 ) : (
                   <>

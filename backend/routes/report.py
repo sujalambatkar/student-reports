@@ -2,7 +2,10 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from routes.pagination import OFFSET, capped, pages_for
 from sqlalchemy.orm import Session, defer
 from models.pg_database import get_db
-from models.pg_models import Report, RubricSubject, RubricPhase, RubricQuestion, RubricResponse
+from models.pg_models import Report, ReportJob, RubricSubject, RubricPhase, RubricQuestion, RubricResponse
+from models.pg_database import SessionLocal
+from concurrent.futures import ThreadPoolExecutor
+import logging
 from routes.auth import require_any_role, get_current_user
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -12,7 +15,7 @@ from reportlab.lib.units import cm
 import io
 import base64
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from fastapi.responses import StreamingResponse, Response
 import re
 import zipfile
@@ -466,6 +469,34 @@ def save_draft(data: ReportData, db: Session = Depends(get_db), user: dict = Dep
         raise HTTPException(status_code=500, detail=f"Failed to save draft: {str(e)}")
 
 
+def draft_to_report_data(draft: Report) -> ReportData:
+    """Rebuild the generation input from a saved draft. Raises ValueError/TypeError/KeyError if the draft is corrupted."""
+    phases = {}
+    for phase_name, phase_val in (draft.phase_results or {}).items():
+        if isinstance(phase_val, dict) and "questions" in phase_val:
+            phases[phase_name] = PhaseResult(**phase_val)
+        elif isinstance(phase_val, PhaseResult):
+            phases[phase_name] = phase_val
+        else:
+            raise ValueError(f"Malformed phase data for phase '{phase_name}': missing 'questions' key")
+    return ReportData(
+        org_id=draft.org_id or "",
+        lab_id=draft.lab_id,
+        school_id=draft.school_id,
+        academic_year=draft.academic_year,
+        medium=draft.medium,
+        subject_id=draft.subject_id,
+        subject_name=draft.subject_name,
+        batch_id=draft.batch_id or "",
+        batch_name=draft.batch_name or "",
+        student_id=draft.student_id,
+        student_name=draft.student_name,
+        selected_phases=draft.selected_phases,
+        phase_results=phases,
+        teacher_remark=draft.teacher_remark or "",
+    )
+
+
 @router.post("/generate-from-draft/{draft_id}")
 def generate_from_draft(draft_id: int, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
     """Generate PDF from a saved draft and update its status."""
@@ -474,33 +505,8 @@ def generate_from_draft(draft_id: int, db: Session = Depends(get_db), user: dict
         raise HTTPException(status_code=404, detail="Draft not found")
     require_report(user, draft)
 
-    # Reconstruct ReportData from draft
     try:
-        reconstructed_phases = {}
-        for phase_name, phase_val in draft.phase_results.items():
-            if isinstance(phase_val, dict) and "questions" in phase_val:
-                reconstructed_phases[phase_name] = PhaseResult(**phase_val)
-            elif isinstance(phase_val, PhaseResult):
-                reconstructed_phases[phase_name] = phase_val
-            else:
-                raise ValueError(f"Malformed phase data for phase '{phase_name}': missing 'questions' key")
-
-        data = ReportData(
-            org_id=draft.org_id or "",
-            lab_id=draft.lab_id,
-            school_id=draft.school_id,
-            academic_year=draft.academic_year,
-            medium=draft.medium,
-            subject_id=draft.subject_id,
-            subject_name=draft.subject_name,
-            batch_id=draft.batch_id or "",
-            batch_name=draft.batch_name or "",
-            student_id=draft.student_id,
-            student_name=draft.student_name,
-            selected_phases=draft.selected_phases,
-            phase_results=reconstructed_phases,
-            teacher_remark=draft.teacher_remark or "",
-        )
+        data = draft_to_report_data(draft)
     except (ValueError, TypeError, KeyError) as e:
         raise HTTPException(status_code=422, detail=f"Draft data is corrupted and cannot be used to generate a report: {str(e)}")
 
@@ -520,44 +526,108 @@ def generate_from_draft(draft_id: int, db: Session = Depends(get_db), user: dict
     return {"message": "Report generated from draft!", "pdf_base64": pdf_base64}
 
 
-@router.post("/generate-all-drafts/{batch_id}")
+# --- Background batch generation -------------------------------------------------------------
+# One PDF takes ~30 ms, so single-report endpoints stay synchronous (the UI needs the PDF back). Generating a
+# whole batch is N of those in one request, so it runs as a job: the POST returns at once, a worker thread
+# commits one draft at a time (progress is durable, a bad draft only fails itself) and clients poll the job.
+_pdf_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-job")
+JOB_STALE_AFTER = timedelta(minutes=15)   # an active job with no progress for this long is considered dead
+JOB_KEEP_FOR = timedelta(days=7)
+MAX_JOB_ERRORS = 50
+log = logging.getLogger("report_jobs")
+
+
+def _job_is_stale(job: ReportJob) -> bool:
+    return job.status in ("queued", "running") and datetime.utcnow() - job.updated_at > JOB_STALE_AFTER
+
+
+def _run_generate_job(job_id: int, draft_ids: list[int]):
+    db = SessionLocal()
+    try:
+        job = db.get(ReportJob, job_id)
+        job.status = "running"
+        job.updated_at = datetime.utcnow()
+        db.commit()
+        errors = []
+        for draft_id in draft_ids:
+            draft = db.get(Report, draft_id)
+            try:
+                if draft is None or draft.status != "draft":
+                    pass  # deleted or already generated meanwhile: nothing to do
+                else:
+                    draft.pdf_base64 = generate_pdf(draft_to_report_data(draft), db)
+                    draft.pdf_path = None
+                    draft.pdf_filename = make_pdf_filename(draft.student_id, draft.batch_id)
+                    draft.status = "generated"
+                job.completed += 1
+            except Exception as e:
+                db.rollback()
+                job = db.get(ReportJob, job_id)
+                job.failed += 1
+                if len(errors) < MAX_JOB_ERRORS:
+                    errors.append(f"{draft.student_name if draft else draft_id}: {str(e)[:200]}")
+                    job.errors = list(errors)
+            job.updated_at = datetime.utcnow()
+            db.commit()
+            if draft is not None and draft in db:
+                db.expunge(draft)  # don't keep every generated PDF in memory for a big batch
+        job.status = "done"
+        job.finished_at = job.updated_at = datetime.utcnow()
+        db.commit()
+    except Exception:
+        log.exception("report job %s crashed", job_id)
+        db.rollback()
+        job = db.get(ReportJob, job_id)
+        if job:
+            job.status = "failed"
+            job.errors = (job.errors or []) + ["The job stopped unexpectedly. Start it again to finish the remaining drafts."]
+            job.finished_at = job.updated_at = datetime.utcnow()
+            db.commit()
+    finally:
+        db.close()
+
+
+@router.post("/generate-all-drafts/{batch_id}", status_code=202)
 def generate_all_drafts(batch_id: str, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
-    """Generate PDFs for all drafts in a batch."""
-    drafts = [d for d in db.query(Report).filter_by(batch_id=batch_id, status="draft").all() if report_ok(user, d)]
-    if not drafts:
+    """Start generating the PDFs of every draft in a batch. Returns a job to poll at GET /report/jobs/{job_id}."""
+    require_batch(db, user, batch_id)
+    now = datetime.utcnow()
+    db.query(ReportJob).filter(ReportJob.finished_at < now - JOB_KEEP_FOR).delete()
+
+    # One active job per batch: a double click (or two admins) gets the job that is already running
+    active = db.query(ReportJob).filter(ReportJob.batch_id == batch_id, ReportJob.status.in_(["queued", "running"])).all()
+    for job in active:
+        if _job_is_stale(job):
+            job.status, job.finished_at = "failed", now
+            job.errors = (job.errors or []) + ["Interrupted (no progress); start it again to finish the remaining drafts."]
+        else:
+            db.commit()
+            return {**job.to_dict(), "already_running": True}
+
+    draft_ids = [d.id for d in db.query(Report).filter_by(batch_id=batch_id, status="draft").order_by(Report.id).all() if report_ok(user, d)]
+    if not draft_ids:
+        db.commit()
         raise HTTPException(status_code=404, detail="No drafts found for this batch")
 
-    generated = 0
-    errors = []
-    for draft in drafts:
-        try:
-            data = ReportData(
-                org_id=draft.org_id or "",
-                lab_id=draft.lab_id,
-                school_id=draft.school_id,
-                academic_year=draft.academic_year,
-                medium=draft.medium,
-                subject_id=draft.subject_id,
-                subject_name=draft.subject_name,
-                batch_id=draft.batch_id or "",
-                batch_name=draft.batch_name or "",
-                student_id=draft.student_id,
-                student_name=draft.student_name,
-                selected_phases=draft.selected_phases,
-                phase_results={k: PhaseResult(**v) if isinstance(v, dict) else v for k, v in draft.phase_results.items()},
-                teacher_remark=draft.teacher_remark or "",
-            )
-            pdf_base64 = generate_pdf(data, db)
-            draft.pdf_base64 = pdf_base64
-            draft.pdf_path = None
-            draft.pdf_filename = make_pdf_filename(draft.student_id, draft.batch_id)
-            draft.status = "generated"
-            generated += 1
-        except Exception as e:
-            errors.append(f"{draft.student_name}: {str(e)}")
-
+    job = ReportJob(batch_id=batch_id, requested_by=user["email"], status="queued", total=len(draft_ids),
+                    created_at=now, updated_at=now)
+    db.add(job)
     db.commit()
-    return {"message": f"Generated {generated} reports", "generated": generated, "errors": errors}
+    _pdf_pool.submit(_run_generate_job, job.id, draft_ids)
+    return {**job.to_dict(), "already_running": False}
+
+
+@router.get("/jobs/{job_id}")
+def get_generate_job(job_id: int, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+    job = db.get(ReportJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    require_batch(db, user, job.batch_id)
+    if _job_is_stale(job):
+        job.status, job.finished_at = "failed", datetime.utcnow()
+        job.errors = (job.errors or []) + ["Interrupted (no progress); start it again to finish the remaining drafts."]
+        db.commit()
+    return job.to_dict()
 
 
 @router.get("/pending-students/{batch_id}")

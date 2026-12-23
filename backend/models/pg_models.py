@@ -195,3 +195,26 @@ class LoginAttempt(Base):
     email = Column(String, nullable=False, index=True)  # lowercased
     ip = Column(String, nullable=False, index=True)
     attempted_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+
+class ReportJob(Base):
+    """Background 'generate all drafts of a batch' job. Progress lives in the DB so any worker can report it."""
+    __tablename__ = "report_jobs"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_id = Column(String, ForeignKey("batches.batch_id", ondelete="CASCADE"), nullable=False, index=True)
+    requested_by = Column(String, nullable=False)
+    status = Column(String, nullable=False)  # queued | running | done | failed
+    total = Column(Integer, nullable=False, server_default="0")
+    completed = Column(Integer, nullable=False, server_default="0")   # drafts turned into PDFs
+    failed = Column(Integer, nullable=False, server_default="0")      # drafts that raised an error
+    errors = Column(JSONB, nullable=False, server_default="[]")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    finished_at = Column(DateTime)
+
+    def to_dict(self):
+        return {
+            "job_id": self.id, "batch_id": self.batch_id, "status": self.status,
+            "total": self.total, "completed": self.completed, "failed": self.failed,
+            "errors": self.errors or [],
+        }

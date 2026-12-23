@@ -112,3 +112,4 @@ export const saveDraft = (data: any) => API.post("/report/save-draft", data);
 export const generateFromDraft = (draftId: number) => API.post(`/report/generate-from-draft/${draftId}`);
 export const getPendingStudents = (batchId: string) => API.get(`/report/pending-students/${batchId}`);
 export const generateAllDrafts = (batchId: string) => API.post(`/report/generate-all-drafts/${batchId}`);
+export const getGenerateJob = (jobId: number) => API.get(`/report/jobs/${jobId}`);
