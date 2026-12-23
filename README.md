@@ -46,7 +46,28 @@ The browser app signs in with an **httpOnly cookie** (`access_token`, 8 hours): 
 - **CSRF:** because browsers attach cookies automatically, every state-changing request authenticated by cookie must carry `X-Requested-With: XMLHttpRequest` (the frontend's axios client adds it). Browsers cannot add that header on a cross-site request unless the API's CORS policy allows the origin.
 - **Scripts and API clients** can send `Authorization: Bearer <token>` instead (no CSRF header needed) and get the token from `POST /auth/login` with the header `X-Auth-Mode: bearer`.
 - `POST /auth/logout` expires the cookie. The token itself is stateless and stays valid until it expires, so a copied token is not revoked by logging out.
-- **Deployment:** serve the app and the API over HTTPS on the **same registrable domain** (e.g. `app.example.com` and `api.example.com`) and keep the defaults (`COOKIE_SAMESITE=lax`, `COOKIE_SECURE=auto`: Secure unless every CORS origin is localhost). Completely separate domains need `COOKIE_SAMESITE=none` and `COOKIE_SECURE=true`, and some browsers block such third-party cookies. `CORS_ORIGINS` must list the exact frontend origin(s). Set `COOKIE_DOMAIN=.example.com` if the cookie must be shared across subdomains.
+- **Deployment:** see [Deploying: CORS, cookies and the API URL](#deploying-cors-cookies-and-the-api-url).
+
+### Deploying: CORS, cookies and the API URL
+
+Cookie login only works when the browser is willing to send the cookie on requests from the app to the API. Three settings have to agree:
+
+| Setting | Where | Rule |
+|---|---|---|
+| `NEXT_PUBLIC_API_URL` | frontend, **build time** | The backend's public origin, e.g. `https://api.example.com` (no path, no trailing slash). It is inlined into the JavaScript bundle by `next build`; changing it later, or setting it only when running `next start`, does nothing. **Change it = rebuild.** `next build` refuses to run when it is missing or malformed (otherwise the bundle would silently call `http://localhost:8000`). In Docker, pass it as a build `ARG`, not only as a runtime env var. |
+| `CORS_ORIGINS` | backend, runtime | Exact frontend origin(s), comma-separated: `https://app.example.com`. Scheme and host only: no path, no `*` (credentialed requests reject wildcards). Whitespace and a trailing `/` are tolerated; malformed values stop the backend at startup. Include the `www.` variant or any preview URL if users reach the app that way, since each origin must be listed. |
+| `COOKIE_SAMESITE` / `COOKIE_SECURE` / `COOKIE_DOMAIN` | backend, runtime | See below. |
+
+**Same site is the supported setup.** Serve the app and the API from the same registrable domain (`app.example.com` + `api.example.com`) over HTTPS and keep the defaults (`COOKIE_SAMESITE=lax`, `COOKIE_SECURE=auto`, which is Secure unless every origin is localhost).
+
+**Pitfalls**
+
+- *Different registrable domains* (e.g. `myapp.vercel.app` + `myapi.onrender.com`; the platform's public-suffix list makes each subdomain its own "site"): `lax` cookies are not sent on cross-site `fetch`/XHR, so login succeeds and the next request is `401`. Fix by putting both under one custom domain. `COOKIE_SAMESITE=none` + `COOKIE_SECURE=true` is a last resort, because Safari and Chrome's third-party-cookie restrictions may still drop it.
+- *Plain `http://` in production*: `Secure` cookies are never stored. Use HTTPS on both ends; never set `COOKIE_SECURE=false` outside local development.
+- *Cookie shared across subdomains*: set `COOKIE_DOMAIN=.example.com` only if another subdomain must read the session; otherwise leave it unset (host-only is tighter).
+- *Reverse proxy*: forward `Origin` untouched, don't add a second `Access-Control-Allow-Origin`, and run uvicorn with `--proxy-headers` (see Login protection).
+- *Symptoms*: a browser console "blocked by CORS policy" or a preflight without `Access-Control-Allow-Origin` means `CORS_ORIGINS` doesn't exactly match the page's origin; login works but every later call is `401` means the cookie isn't being stored or sent (SameSite/Secure/domain).
+
 
 ### Login protection
 

@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query, Header
 from routes.pagination import capped
+from config import parse_cors_origins
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from typing import Optional
 from sqlalchemy.orm import Session
@@ -46,7 +47,7 @@ def _cookie_settings() -> dict:
     COOKIE_SAMESITE lax (default) | strict | none. Use lax when the app and API share a registrable domain
                     (app.example.com + api.example.com); 'none' is for fully separate domains and needs Secure.
     COOKIE_DOMAIN   optional, e.g. .example.com"""
-    origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
+    origins = parse_cors_origins()
     local = all(o.startswith(("http://localhost", "http://127.0.0.1")) for o in origins)
     flag = os.getenv("COOKIE_SECURE", "auto").strip().lower()
     secure = (not local) if flag == "auto" else flag in ("1", "true", "yes")

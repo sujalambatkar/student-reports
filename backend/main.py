@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from models.pg_database import engine
 from routes import teacher, admin, report
 from routes.auth import router as auth_router, seed_superadmin
+from config import parse_cors_origins
 from dotenv import load_dotenv
 import os
 
@@ -49,7 +50,7 @@ async def integrity_error_handler(request: Request, exc: IntegrityError):
         detail = "This change conflicts with existing data."
     return JSONResponse(status_code=409, content={"detail": detail})
 
-CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+CORS_ORIGINS = parse_cors_origins()
 
 app.add_middleware(
     CORSMiddleware,
