@@ -92,6 +92,10 @@ npm install
 npm run dev
 ```
 
+## Tests
+
+`cd backend && pip install -r requirements-dev.txt && pytest` runs 150 tests against a throwaway database (see [backend/README.md](backend/README.md#tests)).
+
 ## Further reading
 
 - [DECISIONS.md](DECISIONS.md): architecture and design decisions

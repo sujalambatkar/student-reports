@@ -35,3 +35,22 @@ The leftover `rubrics` table (from the old Mongo-era storage) is not managed by 
 ```bash
 .venv/bin/uvicorn main:app --port 8000
 ```
+
+
+## Tests
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+pytest
+```
+
+150 tests, about 15 seconds. They run the real app in-process against a **throwaway PostgreSQL database** that the test setup creates, migrates with Alembic and drops (`tests/conftest.py`). `backend/.env` is never read and the real database is never touched.
+
+- By default it connects to Postgres as the current OS user (`postgresql+psycopg://localhost/postgres`) and creates `reports_test_<random>`. Use `TEST_ADMIN_URL` for a role that may `CREATE DATABASE`.
+- Or point `TEST_DATABASE_URL` at an existing **empty** database (for example a CI service container); the migration tests that need extra databases are skipped without `TEST_ADMIN_URL`.
+- The database name must contain `test`, or the run refuses to start.
+
+What is covered: login throttling and password rules, ownership/scope checks on every role, foreign keys and cascades, PDF storage and drafts, bulk import (all-or-nothing, row isolation), pagination limits, background PDF jobs including dead-job handling, and the Alembic migrations (upgrade, downgrade, orphan refusal, drift between models and migrations).
+
+When you change the models, write a migration; `test_models_and_migrations_agree` fails until you do.
