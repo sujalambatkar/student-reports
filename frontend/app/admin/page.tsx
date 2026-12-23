@@ -170,7 +170,7 @@ function AdminPage() {
     try {
       const res = await bulkImport(formData);
       if (res.data.error) {
-        setImportErrors([res.data.error]);
+        setImportErrors([res.data.error, ...(res.data.errors || [])]);
       } else { 
         setImportResults(res.data.imported);
         setImportSkipped(res.data.skipped || []);

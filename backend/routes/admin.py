@@ -1,4 +1,6 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Query
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from models.pg_database import get_db
 from models.pg_models import (
@@ -483,16 +485,26 @@ def get_stats(db: Session = Depends(get_db), user: dict = Depends(get_current_us
 
 # --- Bulk Import ---
 @router.post("/bulk-import")
-async def bulk_import(file: UploadFile = File(...), db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+async def bulk_import(
+    file: UploadFile = File(...),
+    skip_errors: bool = Query(False, description="Import the good rows even if some rows have errors. Default: all-or-nothing."),
+    db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    """All-or-nothing by default: if any row has an error, nothing is written and every problem is reported,
+    so the file can be fixed and re-uploaded. With skip_errors=true the valid rows are imported and the bad ones
+    are reported (each row is still atomic: a failing row leaves no half-created org/lab/school/batch behind)."""
     contents = await file.read()
     if len(contents) > 10 * 1024 * 1024:  # 10MB limit
         raise HTTPException(status_code=400, detail="File too large. Maximum size is 10MB.")
 
     try:
-        if file.filename.endswith(".csv"):
-            df = pd.read_csv(BytesIO(contents))
+        # Read everything as text and keep empty cells as "" (pandas would otherwise turn them, and
+        # values like "NA" or "null", into NaN, which str() renders as the text "nan")
+        if (file.filename or "").lower().endswith(".csv"):
+            df = pd.read_csv(BytesIO(contents), dtype=str, keep_default_na=False)
         else:
-            df = pd.read_excel(BytesIO(contents))
+            df = pd.read_excel(BytesIO(contents), dtype=str, keep_default_na=False)
     except Exception as e:
         return {"error": f"Could not read file: {str(e)}"}
 
@@ -520,7 +532,11 @@ async def bulk_import(file: UploadFile = File(...), db: Session = Depends(get_db
         first_part = batch_name.split("_")[0].lower()
         return subject_map.get(first_part, first_part)
 
+    # One import at a time: student IDs are numbered from a count, so concurrent imports would collide
+    db.execute(text("SELECT pg_advisory_xact_lock(7305001)"))
+
     for index, row in df.iterrows():
+        before = dict(results)
         try:
             org_name = str(row.get("Organisation", "")).strip()
             student_name = str(row.get("Student_Name", "")).strip()
@@ -563,67 +579,96 @@ async def bulk_import(file: UploadFile = File(...), db: Session = Depends(get_db
                         or (existing_school and existing_school.lab_id != lab_id):
                     errors.append(f"Row {index + 2} ({student_name}): outside your assigned org/lab")
                     continue
-            if not db.query(Organization).filter_by(org_id=org_id).first():
-                db.add(Organization(org_id=org_id, org_name=org_name))
+            with db.begin_nested():  # savepoint: a failing row is undone completely, others are unaffected
+                if not db.query(Organization).filter_by(org_id=org_id).first():
+                    db.add(Organization(org_id=org_id, org_name=org_name))
+                    db.flush()
+                    results["organizations"] += 1
+
+                # Create lab
+                lab_id = lab_name.lower().replace(" ", "_").replace(",", "")
+                lab = db.query(Lab).filter_by(lab_id=lab_id).first()
+                if lab and lab.org_id != org_id:
+                    raise ValueError(f"lab '{lab_name}' already belongs to a different organisation")
+                if not lab:
+                    db.add(Lab(lab_id=lab_id, lab_name=lab_name, org_id=org_id))
+                    db.flush()
+                    results["labs"] += 1
+
+                # Create school
+                medium = str(row.get("Medium", "")).strip().lower() if "Medium" in df.columns else "english"
+                if not medium:
+                    medium = "english"
+                school_id = school_name.lower().replace(" ", "_").replace(",", "")
+                school = db.query(School).filter_by(school_id=school_id).first()
+                if school and school.lab_id != lab_id:
+                    raise ValueError(f"school '{school_name}' already belongs to a different lab")
+                if not school:
+                    db.add(School(school_id=school_id, school_name=school_name, lab_id=lab_id, medium=medium))
+                    db.flush()
+                    results["schools"] += 1
+
+                # Create subject
+                subject_id = subject_name.lower().replace(" ", "_") + "_" + school_id + "_" + academic_year.replace("-", "")
+                if not db.query(Subject).filter_by(subject_id=subject_id).first():
+                    db.add(Subject(subject_id=subject_id, subject_name=subject_name.lower(), school_id=school_id, academic_year=academic_year))
+                    db.flush()
+                    results["subjects"] += 1
+
+                # Create batch
+                batch_id = batch_name.lower().replace(" ", "_").replace("/", "_")
+                batch = db.query(Batch).filter_by(batch_id=batch_id).first()
+                if batch and (batch.school_id != school_id or batch.subject_id != subject_id):
+                    raise ValueError(f"batch '{batch_name}' already exists for a different school or subject")
+                if not batch:
+                    db.add(Batch(batch_id=batch_id, batch_name=batch_name, school_id=school_id, subject_id=subject_id, academic_year=academic_year))
+                    db.flush()
+                    results["batches"] += 1
+
+                # Check duplicate by name + batch (same student in same batch)
+                existing = db.query(Student).filter_by(student_name=student_name, batch_id=batch_id).first()
+                if existing:
+                    skipped.append(f"{student_name} ({existing.student_id}) — already exists in batch {batch_name}")
+                    continue
+
+                # Auto-generate student ID
+                student_id = generate_student_id(school_name, batch_name, db)
+
+                db.add(Student(
+                    student_id=student_id,
+                    student_name=student_name,
+                    school_id=school_id,
+                    academic_year=academic_year,
+                    subject_id=subject_id,
+                    batch_id=batch_id,
+                ))
                 db.flush()
-                results["organizations"] += 1
-
-            # Create lab
-            lab_id = lab_name.lower().replace(" ", "_").replace(",", "")
-            if not db.query(Lab).filter_by(lab_id=lab_id).first():
-                db.add(Lab(lab_id=lab_id, lab_name=lab_name, org_id=org_id))
-                db.flush()
-                results["labs"] += 1
-
-            # Create school
-            medium = str(row.get("Medium", "")).strip().lower() if "Medium" in df.columns else "english"
-            if not medium:
-                medium = "english"
-            school_id = school_name.lower().replace(" ", "_").replace(",", "")
-            if not db.query(School).filter_by(school_id=school_id).first():
-                db.add(School(school_id=school_id, school_name=school_name, lab_id=lab_id, medium=medium))
-                db.flush()
-                results["schools"] += 1
-
-            # Create subject
-            subject_id = subject_name.lower().replace(" ", "_") + "_" + school_id + "_" + academic_year.replace("-", "")
-            if not db.query(Subject).filter_by(subject_id=subject_id).first():
-                db.add(Subject(subject_id=subject_id, subject_name=subject_name.lower(), school_id=school_id, academic_year=academic_year))
-                db.flush()
-                results["subjects"] += 1
-
-            # Create batch
-            batch_id = batch_name.lower().replace(" ", "_").replace("/", "_")
-            if not db.query(Batch).filter_by(batch_id=batch_id).first():
-                db.add(Batch(batch_id=batch_id, batch_name=batch_name, school_id=school_id, subject_id=subject_id, academic_year=academic_year))
-                db.flush()
-                results["batches"] += 1
-
-            # Check duplicate by name + batch (same student in same batch)
-            existing = db.query(Student).filter_by(student_name=student_name, batch_id=batch_id).first()
-            if existing:
-                skipped.append(f"{student_name} ({existing.student_id}) — already exists in batch {batch_name}")
-                continue
-
-            # Auto-generate student ID
-            student_id = generate_student_id(school_name, batch_name, db)
-
-            db.add(Student(
-                student_id=student_id,
-                student_name=student_name,
-                school_id=school_id,
-                academic_year=academic_year,
-                subject_id=subject_id,
-                batch_id=batch_id,
-            ))
-            db.flush()
-            generated_ids.append(f"{student_name} → {student_id}")
-            results["students"] += 1
+                generated_ids.append(f"{student_name} → {student_id}")
+                results["students"] += 1
 
         except Exception as e:
+            results.update(before)  # this row's savepoint was rolled back, so don't count what it created
             errors.append(f"Row {index + 2}: Unexpected error — {str(e)}")
 
-    db.commit()
+    if errors and not skip_errors:
+        db.rollback()
+        return {
+            "error": f"Import cancelled: {len(errors)} row(s) have problems. Nothing was imported. "
+                     "Fix them and upload again.",
+            "errors": errors,
+            "skipped": skipped,
+            "rolled_back": True,
+        }
+
+    try:
+        db.commit()
+    except IntegrityError as e:
+        db.rollback()
+        return {
+            "error": "Import failed and was rolled back; nothing was imported. "
+                     f"The data conflicts with existing records ({str(getattr(e, 'orig', e)).splitlines()[0]}).",
+            "rolled_back": True,
+        }
 
     return {
         "message": "Import complete!",
