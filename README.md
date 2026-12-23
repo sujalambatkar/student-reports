@@ -45,6 +45,13 @@ Roles are `superadmin`, `admin` and `teacher`. The JWT carries role, org and lab
 - Passwords must be 12-72 characters.
 - Behind a reverse proxy the client IP is the proxy's. Run uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy ip>` so the per-IP limit sees real addresses.
 
+## Pagination and list limits
+
+- **Tables** (`GET /admin/students`, `GET /report/filter`): `page` (from 1) and `limit` (students: default 50, max 200; reports: default 20, max 100). They return `{students|reports, total, page, pages}`. `/admin/students` also filters by `org_id`, `lab_id`, `school_id`, `academic_year`, `subject_id`, `batch_id` and `search`.
+- **Plain lists** (`/admin/organizations|labs|schools|subjects|batches`, `/auth/users`, `/report/all`): still a JSON array, but capped by `limit` (default and max 1000; users and `/report/all` 500) with `offset`. The full size is in the `X-Total-Count` response header, which CORS exposes.
+- `GET /teacher/search-student` returns at most 20 matches (`limit` up to 50).
+- Out-of-range values (`limit` over the max, `page` below 1) return 422.
+
 ## Bulk import (Excel/CSV)
 
 `POST /admin/bulk-import` is **all-or-nothing** by default: if any row has a problem (missing field, outside the admin's org/lab, a lab/school/batch that already belongs to a different parent), nothing is written and every problem is returned so the file can be fixed and re-uploaded. Add `?skip_errors=true` to import the valid rows and report the rest. Each row is atomic either way, and imports run one at a time. Students already in a batch are reported as skipped, not as errors.

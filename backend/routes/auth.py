@@ -1,4 +1,5 @@
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query
+from routes.pagination import capped
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from models.pg_database import get_db
@@ -212,14 +213,17 @@ def create_user(body: CreateUserRequest, current_user: dict = Depends(get_curren
     return {"message": f"{body.role.capitalize()} created successfully", "email": body.email}
 
 @router.get("/users")
-def get_users(current_user: dict = Depends(require_admin_or_above), db: Session = Depends(get_db)):
+def get_users(response: Response, limit: int = Query(500, ge=1, le=500), offset: int = Query(0, ge=0),
+              current_user: dict = Depends(require_admin_or_above), db: Session = Depends(get_db)):
+    query = db.query(User).order_by(User.id)
     if current_user["role"] == "superadmin":
-        users = db.query(User).all()
+        pass
     elif unrestricted(current_user):
-        users = db.query(User).filter(User.role != "superadmin").all()
+        query = query.filter(User.role != "superadmin")
     else:
         # Admins tied to an org/lab only see the users they created
-        users = db.query(User).filter(User.created_by == current_user["email"]).all()
+        query = query.filter(User.created_by == current_user["email"])
+    users = capped(query, response, limit, offset)
     return [u.to_dict() for u in users]
 
 @router.delete("/users/{email}")

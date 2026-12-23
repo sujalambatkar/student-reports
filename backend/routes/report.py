@@ -1,4 +1,5 @@
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
+from routes.pagination import OFFSET, capped, pages_for
 from sqlalchemy.orm import Session, defer
 from models.pg_database import get_db
 from models.pg_models import Report, RubricSubject, RubricPhase, RubricQuestion, RubricResponse
@@ -587,18 +588,19 @@ def get_pending_students(batch_id: str, db: Session = Depends(get_db), user: dic
 
 
 @router.get("/all")
-def get_all_reports(search: str = "", user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_all_reports(response: Response, search: str = "", limit: int = Query(500, ge=1, le=500), offset: int = OFFSET,
+                    user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     query = scope_reports(db.query(Report).options(defer(Report.pdf_base64)), user)
     if search:
         query = query.filter(Report.student_name.ilike(f"%{search}%"))
-    return [r.to_dict() for r in query.all()]
+    return [r.to_dict() for r in capped(query.order_by(Report.id.desc()), response, limit, offset)]
 
 
 @router.get("/filter")
 def get_filtered_reports(
     org_id: str = "", lab_id: str = "", school_id: str = "",
     academic_year: str = "", subject_id: str = "", batch_id: str = "",
-    student_name: str = "", page: int = 1, limit: int = 20,
+    student_name: str = "", page: int = Query(1, ge=1), limit: int = Query(20, ge=1, le=100),
     user: dict = Depends(get_current_user), db: Session = Depends(get_db)
 ):
     # Users only see reports from their assigned org/lab (unrestricted admins see all)
@@ -612,7 +614,7 @@ def get_filtered_reports(
     if student_name: query = query.filter(Report.student_name.ilike(f"%{student_name}%"))
     total = query.count()
     reports = [r.to_dict() for r in query.order_by(Report.id.desc()).offset((page - 1) * limit).limit(limit).all()]
-    return {"reports": reports, "total": total, "page": page, "pages": (total + limit - 1) // limit if total > 0 else 1}
+    return {"reports": reports, "total": total, "page": page, "pages": pages_for(total, limit)}
 
 
 @router.delete("/{report_id}")

@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   getAllOrgs, getAllLabs, getAllSchools, getAllStudents, getAllSubjects, getAllBatches,
@@ -24,6 +24,11 @@ function AdminPage() {
   const [subjects, setSubjects] = useState<any[]>([]);
   const [batches, setBatches] = useState<any[]>([]);
   const [students, setStudents] = useState<any[]>([]);
+  const [studentPage, setStudentPage] = useState(1);
+  const [studentPages, setStudentPages] = useState(1);
+  const [studentTotal, setStudentTotal] = useState(0);
+  const STUDENT_PAGE_SIZE = 50;
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [studentFilters, setStudentFilters] = useState({
     org_id: "", lab_id: "", school_id: "", academic_year: "", subject_id: "", batch_id: "", search: ""
   });
@@ -191,12 +196,25 @@ function AdminPage() {
     getAllSchools().then((res) => setSchools(res.data));
     getAllSubjects().then((res) => setSubjects(res.data));
     getAllBatches().then((res) => setBatches(res.data));
-    getAllStudents(studentFilters).then((res) => setStudents(res.data));
+    loadStudents(studentFilters, studentPage);
     getStats().then((res) => setStats(res.data));
 };
 
+  // One page of students from the server (the full list can be thousands of rows)
+  const loadStudents = async (filters: any, page: number) => {
+      const res = await getAllStudents({ ...filters, page, limit: STUDENT_PAGE_SIZE });
+      if (res.data.students.length === 0 && page > 1) {
+          // e.g. the last student of the last page was deleted: step back one page
+          return loadStudents(filters, page - 1);
+      }
+      setStudents(res.data.students);
+      setStudentTotal(res.data.total);
+      setStudentPages(res.data.pages);
+      setStudentPage(res.data.page);
+  };
+
   const fetchFilteredStudents = (filters: any) => {
-      getAllStudents(filters).then((res) => setStudents(res.data));
+      loadStudents(filters, 1);
       if (filters.school_id && filters.academic_year && filters.subject_id) {
           getAllBatches({ school_id: filters.school_id, academic_year: filters.academic_year, subject_id: filters.subject_id })
               .then((res) => setBatches(res.data));
@@ -369,7 +387,7 @@ function AdminPage() {
   const studentsByBatch = batches.map((batch) => ({
     ...batch,
     students: students.filter((s) => s.batch_id === batch.batch_id),
-  }));
+  })).filter((b) => studentPages <= 1 || b.students.length > 0); // when paged, hide batches that have no rows on this page
 
   return (
     <main className="min-h-screen bg-gray-50">
@@ -874,20 +892,18 @@ function AdminPage() {
                       )}
                     </select>
 
-                    <select
+                    <input
+                      type="search"
                       className={inputClass}
+                      placeholder="Search student name"
                       value={studentFilters.search}
                       onChange={(e) => {
                         const newFilters = { ...studentFilters, search: e.target.value };
                         setStudentFilters(newFilters);
-                        fetchFilteredStudents(newFilters);
+                        if (searchTimer.current) clearTimeout(searchTimer.current);
+                        searchTimer.current = setTimeout(() => fetchFilteredStudents(newFilters), 300);
                       }}
-                    >
-                      <option value="">All Students</option>
-                      {students.map((s) => (
-                        <option key={s.student_id} value={s.student_name}>{s.student_name}</option>
-                      ))}
-                    </select>
+                    />
                   </div>
 
                   {!studentFilters.org_id ? (
@@ -897,7 +913,7 @@ function AdminPage() {
                   ) : (
                     <>
                       {/* Student count */}
-                      <p className="text-xs text-gray-400">{students.length} student{students.length !== 1 ? "s" : ""} found</p>
+                      <p className="text-xs text-gray-400">{studentTotal} student{studentTotal !== 1 ? "s" : ""} found{studentPages > 1 ? ` · page ${studentPage} of ${studentPages}` : ""}</p>
 
                       {/* Students list grouped by batch */}
                       {studentsByBatch.filter(batch =>
@@ -925,6 +941,22 @@ function AdminPage() {
                           )}
                         </div>
                       ))}
+
+                      {studentPages > 1 && (
+                        <div className="flex items-center justify-center gap-3 pt-2">
+                          <button
+                            onClick={() => loadStudents(studentFilters, studentPage - 1)}
+                            disabled={studentPage <= 1}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                          >Previous</button>
+                          <span className="text-xs text-gray-500">Page {studentPage} of {studentPages}</span>
+                          <button
+                            onClick={() => loadStudents(studentFilters, studentPage + 1)}
+                            disabled={studentPage >= studentPages}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                          >Next</button>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>

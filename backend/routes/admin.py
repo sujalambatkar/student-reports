@@ -1,4 +1,4 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Query
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Query, Response
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -13,6 +13,7 @@ from routes.access import (
     require_lab, require_school, require_subject, require_batch, require_student,
     require_org_manage, allowed_lab_ids, allowed_school_ids,
 )
+from routes.pagination import LIMIT, OFFSET, PAGE_SIZE_MAX, capped, capped_list, pages_for
 from pydantic import BaseModel
 from typing import Optional
 from io import BytesIO
@@ -114,8 +115,11 @@ def _ensure_no_assigned_users(db, org_id: str = "", lab_id: str = ""):
 
 # --- Org Routes ---
 @router.get("/organizations")
-def get_orgs(db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
-    return [o.to_dict() for o in db.query(Organization).all() if org_ok(db, user, o.org_id)]
+def get_orgs(response: Response, limit: int = LIMIT, offset: int = OFFSET, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+    query = db.query(Organization).order_by(Organization.id)
+    if unrestricted(user):
+        return [o.to_dict() for o in capped(query, response, limit, offset)]
+    return [o.to_dict() for o in capped_list([o for o in query.all() if org_ok(db, user, o.org_id)], response, limit, offset)]
 
 @router.post("/organizations")
 def add_org(org: OrgSchema, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
@@ -164,8 +168,12 @@ def delete_org(org_id: str, db: Session = Depends(get_db), user: dict = Depends(
 
 # --- Lab Routes ---
 @router.get("/labs")
-def get_labs(db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
-    return [l.to_dict() for l in db.query(Lab).all() if lab_ok(db, user, l.lab_id)]
+def get_labs(response: Response, limit: int = LIMIT, offset: int = OFFSET, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+    query = db.query(Lab).order_by(Lab.id)
+    ids = allowed_lab_ids(db, user)
+    if ids is not None:
+        query = query.filter(Lab.lab_id.in_(ids))
+    return [l.to_dict() for l in capped(query, response, limit, offset)]
 
 @router.post("/labs")
 def add_lab(lab: LabSchema, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
@@ -217,8 +225,12 @@ def delete_lab(lab_id: str, db: Session = Depends(get_db), user: dict = Depends(
 
 # --- School Routes ---
 @router.get("/schools")
-def get_schools(db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
-    return [s.to_dict() for s in db.query(School).all() if lab_ok(db, user, s.lab_id)]
+def get_schools(response: Response, limit: int = LIMIT, offset: int = OFFSET, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+    query = db.query(School).order_by(School.id)
+    ids = allowed_school_ids(db, user)
+    if ids is not None:
+        query = query.filter(School.school_id.in_(ids))
+    return [s.to_dict() for s in capped(query, response, limit, offset)]
 
 @router.post("/schools")
 def add_school(school: SchoolSchema, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
@@ -266,12 +278,12 @@ def delete_school(school_id: str, db: Session = Depends(get_db), user: dict = De
 
 # --- Subject Routes ---
 @router.get("/subjects")
-def get_subjects(db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+def get_subjects(response: Response, limit: int = LIMIT, offset: int = OFFSET, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
     ids = allowed_school_ids(db, user)
-    query = db.query(Subject)
+    query = db.query(Subject).order_by(Subject.id)
     if ids is not None:
         query = query.filter(Subject.school_id.in_(ids))
-    return [s.to_dict() for s in query.all()]
+    return [s.to_dict() for s in capped(query, response, limit, offset)]
 
 @router.post("/subjects")
 def add_subject(subject: SubjectSchema, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
@@ -315,8 +327,8 @@ def delete_subject(subject_id: str, db: Session = Depends(get_db), user: dict = 
 
 # --- Batch Routes ---
 @router.get("/batches")
-def get_batches(school_id: str = "", subject_id: str = "", academic_year: str = "", db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
-    query = db.query(Batch)
+def get_batches(response: Response, school_id: str = "", subject_id: str = "", academic_year: str = "", limit: int = LIMIT, offset: int = OFFSET, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+    query = db.query(Batch).order_by(Batch.id)
     ids = allowed_school_ids(db, user)
     if ids is not None:
         query = query.filter(Batch.school_id.in_(ids))
@@ -326,7 +338,7 @@ def get_batches(school_id: str = "", subject_id: str = "", academic_year: str = 
         query = query.filter_by(subject_id=subject_id)
     if academic_year:
         query = query.filter_by(academic_year=academic_year)
-    return [b.to_dict() for b in query.all()]
+    return [b.to_dict() for b in capped(query, response, limit, offset)]
 
 @router.post("/batches")
 def add_batch(batch: BatchSchema, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
@@ -365,11 +377,22 @@ def delete_batch(batch_id: str, db: Session = Depends(get_db), user: dict = Depe
 
 # --- Student Routes ---
 @router.get("/students")
-def get_students(school_id: str = "", academic_year: str = "", subject_id: str = "", batch_id: str = "", search: str = "", page: int = 0, limit: int = 0, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+def get_students(
+    org_id: str = "", lab_id: str = "", school_id: str = "", academic_year: str = "", subject_id: str = "",
+    batch_id: str = "", search: str = "",
+    page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=PAGE_SIZE_MAX),
+    db: Session = Depends(get_db), user: dict = Depends(get_current_user),
+):
+    """Paged: returns {students, total, page, pages}."""
     query = db.query(Student)
     ids = allowed_school_ids(db, user)
     if ids is not None:
         query = query.filter(Student.school_id.in_(ids))
+    if lab_id:
+        query = query.filter(Student.school_id.in_(db.query(School.school_id).filter(School.lab_id == lab_id)))
+    elif org_id:
+        lab_ids = db.query(Lab.lab_id).filter(Lab.org_id == org_id)
+        query = query.filter(Student.school_id.in_(db.query(School.school_id).filter(School.lab_id.in_(lab_ids))))
     if school_id:
         query = query.filter_by(school_id=school_id)
     if academic_year:
@@ -380,11 +403,9 @@ def get_students(school_id: str = "", academic_year: str = "", subject_id: str =
         query = query.filter_by(batch_id=batch_id)
     if search:
         query = query.filter(Student.student_name.ilike(f"%{search}%"))
-    if page > 0 and limit > 0:
-        total = query.count()
-        students = [s.to_dict() for s in query.offset((page - 1) * limit).limit(limit).all()]
-        return {"students": students, "total": total, "page": page, "pages": (total + limit - 1) // limit}
-    return [s.to_dict() for s in query.all()]
+    total = query.count()
+    rows = query.order_by(Student.batch_id, Student.student_name, Student.id).offset((page - 1) * limit).limit(limit).all()
+    return {"students": [s.to_dict() for s in rows], "total": total, "page": page, "pages": pages_for(total, limit)}
 
 @router.post("/students")
 def add_student(student: StudentSchema, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):

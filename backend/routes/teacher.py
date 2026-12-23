@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 from models.pg_database import get_db
 from models.pg_models import Organization, Lab, School, Student, Subject, Batch
@@ -50,7 +50,7 @@ def get_students(school_id: str, academic_year: str, subject_id: str, batch_id: 
     return [s.to_dict() for s in db.query(Student).filter_by(school_id=school_id, academic_year=academic_year, subject_id=subject_id, batch_id=batch_id).all()]
 
 @router.get("/search-student")
-def search_student(name: str = "", user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+def search_student(name: str = "", limit: int = Query(20, ge=1, le=50), user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     if not name:
         return []
     query = db.query(Student).filter(Student.student_name.ilike(f"%{name}%"))
@@ -59,4 +59,4 @@ def search_student(name: str = "", user: dict = Depends(get_current_user), db: S
         if not school_ids:
             return []
         query = query.filter(Student.school_id.in_(school_ids))
-    return [s.to_dict() for s in query.all()]
+    return [s.to_dict() for s in query.order_by(Student.student_name, Student.id).limit(limit).all()]
