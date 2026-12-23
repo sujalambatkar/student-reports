@@ -597,7 +597,7 @@ function AdminPage() {
             {/* Errors */}
             {importErrors.length > 0 && (
               <div className="bg-red-50 border border-red-200 rounded-2xl p-5">
-                <h3 className="font-bold text-red-800 text-sm mb-2">❌ {importResults ? `${importErrors.length} row(s) not imported` : `${importErrors.length} Errors — nothing was imported`}</h3>
+                <h3 className="font-bold text-red-800 text-sm mb-2">❌ {importResults ? `${importErrors.length} row(s) not imported` : "Nothing was imported — fix the problems below and upload again"}</h3>
                 <div className="flex flex-col gap-1 max-h-32 overflow-y-auto">
                   {importErrors.map((msg, i) => (
                     <p key={i} className="text-red-700 text-xs">{msg}</p>
