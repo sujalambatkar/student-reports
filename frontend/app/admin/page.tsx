@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { isAxiosError } from "axios";
 import {
   getAllOrgs, getAllLabs, getAllSchools, getAllStudents, getAllSubjects, getAllBatches,
   addOrg, addLab, addSchool, addSubject, addStudent, addBatch,
@@ -51,7 +52,37 @@ function AdminPage() {
     };
 
   // Drill-down handlers
+  // The overview "Students" card lists every student, so it pages through the server like the Students tab does
+  const [shortcutMode, setShortcutMode] = useState(false);
+  const [shortcutPage, setShortcutPage] = useState(1);
+  const [shortcutPages, setShortcutPages] = useState(1);
+  const [shortcutTotal, setShortcutTotal] = useState(0);
+  const [shortcutLoading, setShortcutLoading] = useState(false);
+  const shortcutRequest = useRef(0); // ignore a slow response that arrives after a newer click
+
+  const loadShortcutStudents = async (page: number) => {
+    const request = ++shortcutRequest.current;
+    setShortcutLoading(true);
+    try {
+      const res = await getAllStudents({ page, limit: STUDENT_PAGE_SIZE });
+      if (request !== shortcutRequest.current) return;
+      if (res.data.students.length === 0 && page > 1) { // the last page emptied (students were deleted): step back
+        await loadShortcutStudents(page - 1);
+        return;
+      }
+      setFilteredStudents(res.data.students);
+      setShortcutTotal(res.data.total);
+      setShortcutPages(res.data.pages);
+      setShortcutPage(res.data.page);
+    } catch {
+      if (request === shortcutRequest.current) showSuccess("Could not load students", "error");
+    } finally {
+      if (request === shortcutRequest.current) setShortcutLoading(false);
+    }
+  };
+
   const handleOverviewClick = (level: string) => {
+    setShortcutMode(level === "students");
     setViewLevel(level as any);
     setSelectedOrg(null);
     setSelectedLab(null);
@@ -65,7 +96,7 @@ function AdminPage() {
     if (level === "schools") setFilteredSchools(schools);
     if (level === "subjects") setFilteredSubjects(subjects);
     if (level === "batches") setFilteredBatches(batches);
-    if (level === "students") setFilteredStudents(students);
+    if (level === "students") { setFilteredStudents([]); loadShortcutStudents(1); }
   };
 
   const handleOrgClick = async (orgId: string) => {
@@ -104,6 +135,7 @@ function AdminPage() {
   };
 
   const handleBatchClick = async (batchId: string) => {
+    setShortcutMode(false);
     setSelectedBatch(batchId);
     const res = await getStudents(selectedSchool!, selectedAcademicYear!, selectedSubject!, batchId);
     setFilteredStudents(res.data);
@@ -111,7 +143,8 @@ function AdminPage() {
   };
 
   const handleBack = () => {
-    if (viewLevel === "organizations") setViewLevel("overview");
+    if (viewLevel === "students" && shortcutMode) { setShortcutMode(false); setViewLevel("overview"); }
+    else if (viewLevel === "organizations") setViewLevel("overview");
     else if (viewLevel === "labs") setViewLevel("organizations");
     else if (viewLevel === "schools") setViewLevel("labs");
     else if (viewLevel === "subjects") setViewLevel("schools");
@@ -121,7 +154,8 @@ function AdminPage() {
 
   const getBreadcrumb = () => {
     const crumbs = ["Platform"];
-    if (viewLevel === "organizations") crumbs.push("Organizations");
+    if (viewLevel === "students" && shortcutMode) crumbs.push("Students");
+    else if (viewLevel === "organizations") crumbs.push("Organizations");
     else if (viewLevel === "labs") crumbs.push("Organizations", orgs.find(o => o.org_id === selectedOrg)?.org_name || selectedOrg!, "Labs");
     else if (viewLevel === "schools") crumbs.push("Organizations", orgs.find(o => o.org_id === selectedOrg)?.org_name || selectedOrg!, "Labs", filteredLabs.find(l => l.lab_id === selectedLab)?.lab_name || selectedLab!, "Schools");
     else if (viewLevel === "subjects") crumbs.push("Organizations", orgs.find(o => o.org_id === selectedOrg)?.org_name || selectedOrg!, "Labs", filteredLabs.find(l => l.lab_id === selectedLab)?.lab_name || selectedLab!, "Schools", filteredSchools.find(s => s.school_id === selectedSchool)?.school_name || selectedSchool!, "Subjects");
@@ -131,6 +165,7 @@ function AdminPage() {
   };
 
   const [importing, setImporting] = useState(false);
+  const [skipErrors, setSkipErrors] = useState(false); // false = all-or-nothing, true = import the valid rows
   const [rubricUploading, setRubricUploading] = useState(false);
   const [rubricMsg, setRubricMsg] = useState("");
   const [importResults, setImportResults] = useState<any>(null);
@@ -172,20 +207,25 @@ function AdminPage() {
     setImportGeneratedIds([]);
     const formData = new FormData();
     formData.append("file", file);
+    setImporting(true);
     try {
-      const res = await bulkImport(formData);
+      const res = await bulkImport(formData, skipErrors);
       if (res.data.error) {
+        // Nothing was imported (unreadable file, or all-or-nothing and some rows are wrong): show every problem
         setImportErrors([res.data.error, ...(res.data.errors || [])]);
-      } else { 
+      } else {
+        const rowErrors: string[] = res.data.errors || [];
         setImportResults(res.data.imported);
         setImportSkipped(res.data.skipped || []);
-        setImportErrors(res.data.errors || []);
+        setImportErrors(rowErrors);
         setImportGeneratedIds(res.data.generated_ids || []);
         refreshAll();
-        showSuccess("Import complete!");
+        if (rowErrors.length > 0) showSuccess(`Imported with ${rowErrors.length} row(s) skipped — see below`, "error");
+        else showSuccess("Import complete!");
       }
     } catch (err) {
-      setImportErrors(["Import failed — check your file format!"]);
+      const detail = isAxiosError(err) ? err.response?.data?.detail : undefined;
+      setImportErrors([typeof detail === "string" ? detail : "Import failed — check your file format!"]);
     }
     setImporting(false);
   };
@@ -197,6 +237,7 @@ function AdminPage() {
     getAllSubjects().then((res) => setSubjects(res.data));
     getAllBatches().then((res) => setBatches(res.data));
     loadStudents(studentFilters, studentPage);
+    if (shortcutMode) loadShortcutStudents(shortcutPage);
     getStats().then((res) => setStats(res.data));
 };
 
@@ -428,6 +469,10 @@ function AdminPage() {
             <div>
               <h3 className="font-bold text-gray-900 text-sm">Bulk Import</h3>
               <p className="text-gray-400 text-xs mt-0.5">Upload students via Excel template</p>
+              <label className="flex items-center gap-1.5 mt-1.5 text-xs text-gray-500 cursor-pointer select-none" title="Off: if any row has a problem, nothing is imported and you can fix the file and upload it again. On: rows without problems are imported and the others are listed.">
+                <input type="checkbox" checked={skipErrors} onChange={(e) => setSkipErrors(e.target.checked)} disabled={importing} />
+                Skip bad rows and import the rest
+              </label>
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -552,7 +597,7 @@ function AdminPage() {
             {/* Errors */}
             {importErrors.length > 0 && (
               <div className="bg-red-50 border border-red-200 rounded-2xl p-5">
-                <h3 className="font-bold text-red-800 text-sm mb-2">❌ {importErrors.length} Errors</h3>
+                <h3 className="font-bold text-red-800 text-sm mb-2">❌ {importResults ? `${importErrors.length} row(s) not imported` : `${importErrors.length} Errors — nothing was imported`}</h3>
                 <div className="flex flex-col gap-1 max-h-32 overflow-y-auto">
                   {importErrors.map((msg, i) => (
                     <p key={i} className="text-red-700 text-xs">{msg}</p>
@@ -1069,6 +1114,9 @@ function AdminPage() {
                         <span className="text-gray-400 text-xs">{batch.batch_id}</span>
                       </div>
                     ))}
+                    {viewLevel === "students" && shortcutMode && shortcutLoading && filteredStudents.length === 0 && (
+                      <p className="text-gray-400 text-sm py-4 text-center">Loading students…</p>
+                    )}
                     {viewLevel === "students" && filteredStudents.map((student) => (
                       <div key={student.student_id} className="flex justify-between items-center bg-gray-50 rounded-xl px-4 py-3 text-sm">
                         <div>
@@ -1079,6 +1127,28 @@ function AdminPage() {
                       </div>
                     ))}
                   </div>
+                  {viewLevel === "students" && shortcutMode && (
+                    <div className="flex items-center justify-between gap-3 pt-4 mt-3 border-t border-gray-100">
+                      <p className="text-xs text-gray-400">
+                        {shortcutTotal === 0 ? "No students" : `Showing ${(shortcutPage - 1) * STUDENT_PAGE_SIZE + 1}–${Math.min(shortcutPage * STUDENT_PAGE_SIZE, shortcutTotal)} of ${shortcutTotal.toLocaleString()}`}
+                      </p>
+                      {shortcutPages > 1 && (
+                        <div className="flex items-center gap-3">
+                          <button
+                            onClick={() => loadShortcutStudents(shortcutPage - 1)}
+                            disabled={shortcutPage <= 1 || shortcutLoading}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                          >Previous</button>
+                          <span className="text-xs text-gray-500">Page {shortcutPage} of {shortcutPages}</span>
+                          <button
+                            onClick={() => loadShortcutStudents(shortcutPage + 1)}
+                            disabled={shortcutPage >= shortcutPages || shortcutLoading}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                          >Next</button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </>
             )}
