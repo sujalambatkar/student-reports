@@ -43,6 +43,8 @@ jobs:
     env:
       # conftest.py uses this empty database as is (its name must contain "test") and never reads backend/.env.
       TEST_DATABASE_URL: postgresql+psycopg://ci:ci@localhost:5432/reports_test
+      # The migration tests create and drop extra throwaway databases; the ci role is the container's superuser.
+      TEST_ADMIN_URL: postgresql+psycopg://ci:ci@localhost:5432/postgres
 
     steps:
       - uses: actions/checkout@v4
