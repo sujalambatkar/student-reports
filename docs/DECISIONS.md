@@ -6,7 +6,10 @@
 student-reports/
 │
 ├── README.md                           ← Overview, data held, sessions, deployment, running, tests
-├── DECISIONS.md                        ← This file
+├── docs/DECISIONS.md                   ← This file
+├── docs/DEPLOYMENT.md                  ← AWS deployment guide (EC2 + RDS + Docker + Caddy)
+├── docker-compose.yml, .env.example    ← Production stack (caddy, frontend, backend, migrate) and its settings
+├── deploy/Caddyfile                    ← HTTPS reverse proxy for app.<domain> and api.<domain>
 ├── .github/workflows/ci.yml            ← CI: backend pytest (Postgres service container) + frontend tsc
 │
 ├── backend/                            ← FastAPI Python backend (see backend/README.md)
@@ -31,7 +34,7 @@ student-reports/
 │   │   ├── teacher.py                  ← Read-only cascading dropdowns (scoped by the user's org/lab)
 │   │   └── report.py                   ← PDF generation, drafts, background batch jobs, report filtering
 │   │
-│   ├── tests/                          ← pytest suite (225 tests, throwaway PostgreSQL database)
+│   ├── tests/                          ← pytest suite (235 tests, throwaway PostgreSQL database)
 │   └── assets/grok_logo.png            ← Logo embedded in generated PDFs
 │
 └── frontend/                           ← Next.js 16 TypeScript frontend
@@ -352,4 +355,12 @@ Originally the app ran `create_all()` on startup and schema changes were manual 
 
 **Decision:** GitHub Actions (`.github/workflows/ci.yml`) on pushes to `main` and on pull requests: the backend job runs `pytest` against a `postgres:16` service container (so it also applies every migration to an empty database), and the frontend job runs `npm ci` and `tsc --noEmit`. Permissions are read-only.
 
-**Why:** the 225 tests only protect anything if they run on every change. ESLint is not in CI yet: the project still has 93 lint problems (84 errors, 9 warnings) in files other than `lib/api.ts`, which is clean.
+**Why:** the 235 tests only protect anything if they run on every change. ESLint is not in CI yet: the project still has 93 lint problems (84 errors, 9 warnings) in files other than `lib/api.ts`, which is clean.
+
+---
+
+## 21. Deployment Topology: Docker Compose on EC2, RDS for the Database
+
+**Decision:** One EC2 server runs Docker Compose with Caddy (automatic HTTPS, reverse proxy), the Next.js frontend (`output: "standalone"`), the FastAPI backend, and a one-shot `migrate` service that runs `alembic upgrade head` before the backend starts. The database is RDS PostgreSQL, outside the stack. The app and API are served from two sibling subdomains (`app.` and `api.`), because the backend and frontend share route names (`/admin`, `/teacher`) and the session cookie needs one registrable domain. The backend exposes `GET /health` (checks the database) for container and proxy health checks, and `config.database_url()` accepts plain `postgresql://` URLs as AWS and most tools produce them. Containers run as non-root users. The repository contains no data: a new database holds only the superadmin from the environment, and the rubric is uploaded in the admin page.
+
+**Why:** the plan was a small EC2 server plus RDS, which Compose covers without extra services. Running migrations as their own service keeps the backend's refusal to start on an outdated schema from becoming a deadlock. Uvicorn runs with `--proxy-headers` so the login limiter sees the client IP, which is safe only because the backend port is not published. Tested on a laptop with a real browser; the real certificate, RDS and x86 build are untested until the first deployment and the CI `docker` job. See [DEPLOYMENT.md](DEPLOYMENT.md).

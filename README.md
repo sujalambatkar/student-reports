@@ -100,6 +100,23 @@ In the admin page the **"Skip bad rows and import the rest"** checkbox next to U
 
 **Batch names are unique per school** (case-insensitive), so two schools can both have `Robotics_2025_G7B_B1`. New batches get the id `<school_id>_<name>`; batches created earlier keep their old name-only id, and imports and `POST /admin/batches` find them by school + name. The database enforces it (`uq_batches_school_name`).
 
+## Repository layout
+
+```
+backend/        FastAPI API, Alembic migrations, tests, Dockerfile
+frontend/       Next.js app, Dockerfile
+deploy/         Caddyfile (HTTPS reverse proxy)
+docs/           DECISIONS.md (design decisions), DEPLOYMENT.md (AWS guide)
+docker-compose.yml, .env.example    production stack and its settings
+.github/workflows/ci.yml            CI: backend tests, frontend type check, Docker image builds
+```
+
+The repository holds no student data. A new database starts with only the superadmin from `SUPERADMIN_EMAIL` / `SUPERADMIN_PASSWORD`; an admin uploads the rubric and then bulk-imports students.
+
+## Deploying
+
+Target: one EC2 server running Docker Compose (Caddy + frontend + backend) with RDS PostgreSQL. In short: `cp .env.example .env`, fill it in, `docker compose up -d --build`. Migrations run automatically. Full steps, DNS, security groups and troubleshooting are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). For a local trial with a bundled database: `docker compose --profile local-db up --build` (see `.env.example`).
+
 ## Running locally
 
 ### Backend
@@ -130,7 +147,7 @@ npm run dev
 
 ## Tests
 
-`cd backend && pip install -r requirements-dev.txt && pytest` runs 225 tests against a throwaway database (see [backend/README.md](backend/README.md#tests)). The frontend has no automated tests; its checks are `npx tsc --noEmit` and, before a release, a manual click-through (login, logout, upload, pagination, PDF job).
+`cd backend && pip install -r requirements-dev.txt && pytest` runs 235 tests against a throwaway database (see [backend/README.md](backend/README.md#tests)). The frontend has no automated tests; its checks are `npx tsc --noEmit` and, before a release, a manual click-through (login, logout, upload, pagination, PDF job).
 
 ### Continuous integration
 
@@ -142,9 +159,10 @@ npm run dev
 - **Teacher page:** the "Bulk Import Students → Upload File" card always fails for teachers (the endpoint is admin-only, 403) and the page can only say "Import failed — check your file format!". Hide the card for teachers or show the server's message.
 - **Teacher page:** a session revoked while Quick Search is in use logs an uncaught `Request failed with status code 401` in the console; the redirect to `/login` still works.
 - **Reports page:** before drafts are generated, each draft appears twice (in the "pending" panel and as a "Draft" card).
-- **Logout** ends the user's sessions on every device (see decision 14 in DECISIONS.md).
+- **Logout** ends the user's sessions on every device (see decision 14 in docs/DECISIONS.md).
 - Bulk import derives `school_id` from the school name alone, so school names are still globally unique ids (batch names are not).
 
 ## Further reading
 
-- [DECISIONS.md](DECISIONS.md): architecture and design decisions
+- [docs/DECISIONS.md](docs/DECISIONS.md): architecture and design decisions
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deploying on AWS (EC2 + RDS + Docker + Caddy)

@@ -1,0 +1,37 @@
+# Reverse proxy and automatic HTTPS for the two public hostnames.
+#
+#   {$APP_ORIGIN}  ->  the Next.js frontend   (e.g. https://app.example.com)
+#   {$API_ORIGIN}  ->  the FastAPI backend    (e.g. https://api.example.com)
+#
+# With an https:// origin, Caddy obtains and renews a Let's Encrypt certificate by itself (DNS must already point
+# at this server and ports 80 and 443 must be open). With an http:// origin it serves plain HTTP (local testing only).
+# The two hostnames must share one registrable domain (app.example.com + api.example.com) so the session cookie
+# is same-site; see docs/DEPLOYMENT.md.
+
+{$APP_ORIGIN} {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+	reverse_proxy frontend:3000
+}
+
+{$API_ORIGIN} {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		-Server
+	}
+	# The backend rejects uploads over 10 MB; stop bigger bodies here before they reach it
+	request_body {
+		max_size 12MB
+	}
+	# Caddy adds X-Forwarded-For/-Proto; uvicorn runs with --proxy-headers so login throttling sees real client IPs
+	reverse_proxy backend:8000 {
+		health_uri /health
+		health_interval 15s
+	}
+}

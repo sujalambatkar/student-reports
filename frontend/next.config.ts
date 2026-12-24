@@ -17,5 +17,6 @@ export default function config(phase: string): NextConfig {
       throw new Error(`NEXT_PUBLIC_API_URL=${url} must be an origin like https://api.example.com (http/https, no path, no trailing slash).`);
     }
   }
-  return {};
+  // Self-contained server.js for the Docker image (see frontend/Dockerfile)
+  return { output: "standalone" };
 }

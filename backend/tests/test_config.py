@@ -1,5 +1,5 @@
 import pytest
-from config import parse_cors_origins
+from config import database_url, parse_cors_origins
 
 
 class TestParseCorsOrigins:
@@ -44,3 +44,24 @@ class TestParseCorsOrigins:
         monkeypatch.setenv("CORS_ORIGINS", "*")
         with pytest.raises(RuntimeError):
             _cookie_settings()
+
+
+class TestDatabaseUrl:
+    @pytest.mark.parametrize("raw,expected", [
+        ("postgresql://u:p@host:5432/db", "postgresql+psycopg://u:p@host:5432/db"),
+        ("postgres://u:p@host/db?sslmode=require", "postgresql+psycopg://u:p@host/db?sslmode=require"),
+        ("postgresql+psycopg://u:p@host/db", "postgresql+psycopg://u:p@host/db"),
+        ("  postgresql://u:p@host/db  ", "postgresql+psycopg://u:p@host/db"),
+    ])
+    def test_spellings_map_to_the_installed_driver(self, raw, expected):
+        assert database_url(raw) == expected
+
+    def test_reads_the_environment(self, monkeypatch):
+        monkeypatch.setenv("POSTGRES_URL", "postgresql://u@h/db")
+        assert database_url() == "postgresql+psycopg://u@h/db"
+
+    @pytest.mark.parametrize("raw", ["", "   ", None])
+    def test_missing_url_is_refused_with_a_clear_message(self, raw, monkeypatch):
+        monkeypatch.delenv("POSTGRES_URL", raising=False)
+        with pytest.raises(RuntimeError, match="POSTGRES_URL is not set"):
+            database_url(raw)

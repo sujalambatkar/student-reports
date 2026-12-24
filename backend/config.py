@@ -29,3 +29,18 @@ def parse_cors_origins(raw: str | None = None) -> list[str]:
     if not origins:
         raise RuntimeError("CORS_ORIGINS is empty: list the frontend origin(s), e.g. https://app.example.com")
     return origins
+
+
+def database_url(raw: str | None = None) -> str:
+    """POSTGRES_URL for SQLAlchemy. Only the psycopg 3 driver is installed, so the common spellings
+    "postgresql://..." and "postgres://..." (what RDS/Heroku-style tools hand out) are mapped to
+    "postgresql+psycopg://..." instead of failing at startup with 'No module named psycopg2'."""
+    if raw is None:
+        raw = os.getenv("POSTGRES_URL")
+    if not raw or not raw.strip():
+        raise RuntimeError("POSTGRES_URL is not set (put it in backend/.env or the environment)")
+    raw = raw.strip()
+    for prefix in ("postgresql://", "postgres://"):
+        if raw.startswith(prefix):
+            return "postgresql+psycopg://" + raw[len(prefix):]
+    return raw

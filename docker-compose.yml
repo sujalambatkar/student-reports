@@ -1,0 +1,96 @@
+# Production stack for ONE server (EC2): Caddy (HTTPS) + backend + frontend, with the database on RDS.
+#
+#   cp .env.example .env     # fill in the values
+#   docker compose up -d --build
+#
+# `docker compose up` also runs the one-shot `migrate` service first, so the schema is brought to the latest
+# revision before the backend starts (the backend refuses to start against an outdated schema).
+# Step-by-step instructions: docs/DEPLOYMENT.md
+name: student-reports
+
+x-backend-env: &backend-env
+  POSTGRES_URL: ${POSTGRES_URL:?Set POSTGRES_URL in .env}
+  SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env (python3 -c "import secrets; print(secrets.token_hex(32))")}
+  # Only used on the very first start (when no superadmin exists yet)
+  SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL:-}
+  SUPERADMIN_PASSWORD: ${SUPERADMIN_PASSWORD:-}
+  # Exact browser origin of the frontend; also decides whether the session cookie is Secure
+  CORS_ORIGINS: ${APP_ORIGIN:?Set APP_ORIGIN in .env}
+  COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+  COOKIE_SAMESITE: ${COOKIE_SAMESITE:-lax}
+  COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN in .env}
+      API_ORIGIN: ${API_ORIGIN:?Set API_ORIGIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data        # certificates: keep this volume, or Let's Encrypt rate limits will bite on re-creation
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+
+  backend:
+    build: ./backend
+    image: student-reports-backend
+    restart: unless-stopped
+    environment: *backend-env
+    expose:
+      - "8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Compiled into the JavaScript bundle at build time: changing API_ORIGIN needs `docker compose up -d --build`
+        NEXT_PUBLIC_API_URL: ${API_ORIGIN:?Set API_ORIGIN in .env}
+    restart: unless-stopped
+    expose:
+      - "3000"
+
+  # One-shot: apply database migrations, then exit
+  migrate:
+    image: student-reports-backend   # the same image the backend service builds
+    restart: "no"
+    environment: *backend-env
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+
+  # ONLY for trying the stack on a laptop: `docker compose --profile local-db up`. Production uses RDS instead.
+  postgres:
+    image: postgres:16
+    profiles: ["local-db"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: reports
+      POSTGRES_PASSWORD: ${LOCAL_DB_PASSWORD:-local-only-password}
+      POSTGRES_DB: reports
+    volumes:
+      - local_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reports -d reports"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  caddy_data:
+  caddy_config:
+  local_pgdata:

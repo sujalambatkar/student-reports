@@ -18,9 +18,9 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # The database URL always comes from the environment, never from alembic.ini
-_url = os.getenv("POSTGRES_URL")
-if not _url:
-    raise RuntimeError("POSTGRES_URL is not set (put it in backend/.env or the environment)")
+from config import database_url  # noqa: E402
+
+_url = database_url()
 config.set_main_option("sqlalchemy.url", _url.replace("%", "%%"))
 
 target_metadata = Base.metadata

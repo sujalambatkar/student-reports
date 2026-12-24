@@ -1,5 +1,6 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from alembic.config import Config
 from alembic.script import ScriptDirectory
@@ -69,3 +70,14 @@ app.include_router(auth_router, prefix="/auth")
 @app.get("/")
 def root():
     return {"message": "Student Report API is running!"}
+
+
+@app.get("/health")
+def health():
+    """Liveness and database check for the container healthcheck / load balancer. No auth, returns no data."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "database unavailable"})
+    return {"status": "ok"}
